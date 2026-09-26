@@ -79,5 +79,6 @@
       ],
       "note": "OLS description of measured sizes, not extrapolation or a performance gate"
     }
-  ]
+  ],
+  "run_heavy": "rc=0 133s | peak-RSS 1.60GiB | min-avail 56736MiB | peak-load 1.45"
 }
