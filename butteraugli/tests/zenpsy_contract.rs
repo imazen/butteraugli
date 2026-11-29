@@ -206,7 +206,7 @@ fn score_only_diffmap_warm_cold_and_native_bit_exact_parity() {
     let mv = cold_map.maps().next().unwrap();
     assert_eq!(mv.spec.key(), "diffmap");
     assert_eq!(mv.spec.direction(), Direction::Lower);
-    assert_eq!(mv.values.format().role, PlaneRole::Extra(0));
+    assert_eq!(mv.values.format().role, PlaneRole::extra(0));
     assert_eq!(mv.values.width(), w);
     assert_eq!(mv.values.height(), h);
     assert_eq!(cold_map.score().to_bits(), cold_only.score().to_bits());

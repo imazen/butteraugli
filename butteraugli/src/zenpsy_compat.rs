@@ -175,7 +175,7 @@ impl Evaluation for ButteraugliEvaluation {
                 w,
                 h,
                 SampleStride(dm.stride()),
-                PlaneFormat::new(PlaneRole::Extra(0), SampleType::F32),
+                PlaneFormat::new(PlaneRole::extra(0), SampleType::F32),
             )
             .ok()?;
             let grid = MapGrid::new(w, h).ok()?;
