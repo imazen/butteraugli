@@ -1670,7 +1670,7 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=8bcf0fb63dd50dc0a9d1004f9b6e08da5a0d7bd8#8bcf0fb63dd50dc0a9d1004f9b6e08da5a0d7bd8"
+source = "git+https://github.com/imazen/zenpixels?rev=07a9efb91a3e2d1a693db1b0d057377efcd35966#07a9efb91a3e2d1a693db1b0d057377efcd35966"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -1679,7 +1679,7 @@ dependencies = [
 [[package]]
 name = "zenpsy-api"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenpixels?rev=8bcf0fb63dd50dc0a9d1004f9b6e08da5a0d7bd8#8bcf0fb63dd50dc0a9d1004f9b6e08da5a0d7bd8"
+source = "git+https://github.com/imazen/zenpixels?rev=07a9efb91a3e2d1a693db1b0d057377efcd35966#07a9efb91a3e2d1a693db1b0d057377efcd35966"
 dependencies = [
  "how-far",
  "whereat",
