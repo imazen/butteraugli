@@ -27,8 +27,8 @@ colored = "3.1.1"
 imgref = "1.12.3"
 rgb = "0.8.53"
 rayon = "1.12.0"
-zenpixels = { version = ">=0.5.0, <0.6.0", git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3", default-features = false }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3", default-features = false }
+zenpixels = { version = ">=0.5.0, <0.6.0", git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db", default-features = false }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db", default-features = false }
 
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }

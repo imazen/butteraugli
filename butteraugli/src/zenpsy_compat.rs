@@ -509,7 +509,7 @@ fn classify_view(view: &PixelView<'_>) -> MetricResult<IngressKind> {
         range: SignalRange::Full,
         alpha,
         white: None,
-    } = fmt.color
+    } = *fmt.color()
     else {
         return Err(err_msg(
             ErrorKind::UnsupportedInput,
@@ -517,7 +517,7 @@ fn classify_view(view: &PixelView<'_>) -> MetricResult<IngressKind> {
         ));
     };
 
-    let layout = fmt.layout;
+    let layout = fmt.layout();
     let kind = match (transfer, layout, alpha) {
         (Transfer::Srgb, SampleLayout::RGB8, AlphaMode::None) => IngressKind::SrgbRgb8,
         (Transfer::Srgb, SampleLayout::BGR8, AlphaMode::None) => IngressKind::SrgbBgr8,

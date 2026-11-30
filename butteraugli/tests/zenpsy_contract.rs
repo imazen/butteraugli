@@ -206,7 +206,7 @@ fn score_only_diffmap_warm_cold_and_native_bit_exact_parity() {
     let mv = cold_map.maps().next().unwrap();
     assert_eq!(mv.spec.key(), "diffmap");
     assert_eq!(mv.spec.direction(), Direction::Lower);
-    assert_eq!(mv.values.format().role, PlaneRole::extra(0));
+    assert_eq!(mv.values.format().role(), PlaneRole::extra(0));
     assert_eq!(mv.values.width(), w);
     assert_eq!(mv.values.height(), h);
     assert_eq!(cold_map.score().to_bits(), cold_only.score().to_bits());
@@ -396,7 +396,8 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             alpha: AlphaMode::Premultiplied,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let premul = PixelView::new(&rgba, 16, 16, 16 * 4, &premul_fmt).unwrap();
     let err = score(&mut m, &premul, &premul, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
@@ -407,10 +408,10 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
 
     // 4. HDR metadata rejected.
-    let with_hdr = valid.clone().with_hdr(HdrMetadata {
-        content_light_level: Some(ContentLightLevel::new(1000, 400)),
-        mastering: None,
-    });
+    let with_hdr = valid.clone().with_hdr(HdrMetadata::new(
+        Some(ContentLightLevel::new(1000, 400)),
+        None,
+    ));
     let err = score(&mut m, &with_hdr, &with_hdr, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
 
@@ -425,7 +426,8 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             alpha: AlphaMode::Opaque,
             white: Some(DiffuseWhite::BT2408),
         },
-    );
+    )
+    .unwrap();
     let white_view = PixelView::from_typed(&f32_px, 16, 16, &white_fmt).unwrap();
     let err = score(&mut m, &white_view, &white_view, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
@@ -440,7 +442,8 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             alpha: AlphaMode::None,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let bt2020 = PixelView::new(&rgb, 16, 16, 16 * 3, &bt2020_fmt).unwrap();
     let err = score(&mut m, &bt2020, &bt2020, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
