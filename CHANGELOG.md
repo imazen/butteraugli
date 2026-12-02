@@ -66,13 +66,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.9.4] - unreleased
 
 ### Fixed
-- Reuse only matching buffer capacities so half-resolution comparisons cannot retain full-resolution planes; tighten the pre-allocation estimate without changing scores (`d2466a4e`).
+- Reuse only matching buffer capacities so half-resolution comparisons cannot retain full-resolution planes; tighten the pre-allocation estimate without changing scores (`7e96691e`).
 
 ### Added
-- Pre-allocation planar-reference and comparison storage estimate, including concurrent scratch and retained pool buffers (`eab74f26`).
+- Pre-allocation planar-reference and comparison storage estimate, including concurrent scratch and retained pool buffers (`6df767d1`).
 
 
-<!-- NOTE: the workspace version was bumped to 0.9.4 (3e41f32) but 0.9.4 has
+<!-- NOTE: the workspace version was bumped to 0.9.4 (ae33373) but 0.9.4 has
      never been published to crates.io — the latest published release is 0.9.3.
      Everything in this section ships with that publish. `zenmetrics` already
      pins `butteraugli = "0.9.4"` behind a `[patch.crates-io]` path entry, so
@@ -116,10 +116,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   construction — re-scanning them per score call cost +3.6% at 1024x1024
   (measured 2026-08-28); with the redundant scan removed the new API is within
   noise of the default one (-0.7% on the same measurement).
-  (96fd4a9, fa0792a, HEAD)
+  (ba5f52f, fa0792a, HEAD)
 - `ButteraugliReference::compare_linear_planar_with_stop` — cancellable variant
   of `compare_linear_planar`, completing the `*_with_stop` family. The planar
-  compare was the only one without one. Additive to the default surface. (96fd4a9)
+  compare was the only one without one. Additive to the default surface. (ba5f52f)
 - CI: a `Features` matrix job that clippy-lints (`-D warnings`) and tests each
   gated feature combination (`linear-planes`, `internals`, `unsafe-performance`,
   `iir-blur`, and the three-way combination), and a `linear-planes parity` job
@@ -137,12 +137,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- everything below landed earlier in the 0.9.4 line -->
 - `butteraugli_linear_strip_with_stop` — the linear-RGB strip entry point gained
   the cancellable variant its sRGB sibling already had, so every strip function
-  now has one. (4e78d6d, #14)
+  now has one. (86ab07d, #14)
 - `benchmarks/` — committed strip-vs-full memory/speed harness with a 16-36 MP
   A/B, and a per-kernel NEON-vs-scalar SIMD tier-isolation bench in
   `butteraugli-bench/benches/kernel_tiers.rs` (every NEON kernel measured against
-  a forced-scalar arm; no losers). Dev-only, not published. (cda3b66, e0fea53,
-  e49085e)
+  a forced-scalar arm; no losers). Dev-only, not published. (285a93f, e0fea53,
+  41360d8)
 - Memory introspection on `ButteraugliReference` (additive, no behavior change):
   `estimated_reference_bytes(width, height, &params)` returns the a-priori heap cost
   of a reference's persistent multi-resolution precompute (full + optional half-res
@@ -175,8 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `compare_strip_srgb_with_stop`, `compare_strip_linear_imgref_with_stop` thread it
   into the already-per-strip-checked strip walker. Same non-breaking delegation: the
   existing methods call the `_with_stop` versions with `enough::Unstoppable`.
-- `ButteraugliReference::drop_strip_source(&mut self)` — drops the retained reference-side source data (sRGB u8 or linear f32) so subsequent `compare_strip` / `compare_linear_strip` / `compare_strip_srgb` / `compare_strip_linear_imgref` calls return `InvalidParameter`. The non-strip `compare` / `compare_linear` / `compare_linear_planar` paths are unaffected. Use when the caller has determined that no strip dispatch will follow on this reference and wants to reclaim the per-pixel retention. (3e41f32)
-- `ButteraugliReference::shrink_to_fit(&mut self)` — drains the persistent `BufferPool`, releasing any cached transient buffers held between `compare` calls at the cost of one re-allocation on the next `compare` call. Cached XYB pyramid / mask / source data is retained (the warm-ref speedup over a cold `butteraugli()` call still applies). (3e41f32)
+- `ButteraugliReference::drop_strip_source(&mut self)` — drops the retained reference-side source data (sRGB u8 or linear f32) so subsequent `compare_strip` / `compare_linear_strip` / `compare_strip_srgb` / `compare_strip_linear_imgref` calls return `InvalidParameter`. The non-strip `compare` / `compare_linear` / `compare_linear_planar` paths are unaffected. Use when the caller has determined that no strip dispatch will follow on this reference and wants to reclaim the per-pixel retention. (ae33373)
+- `ButteraugliReference::shrink_to_fit(&mut self)` — drains the persistent `BufferPool`, releasing any cached transient buffers held between `compare` calls at the cost of one re-allocation on the next `compare` call. Cached XYB pyramid / mask / source data is retained (the warm-ref speedup over a cold `butteraugli()` call still applies). (ae33373)
 - Versioned public-API surface snapshot at `docs/public-api/butteraugli.txt`, regenerated on every `cargo test` by `butteraugli/tests/public_api_doc.rs` (`ZEN_API_DOC=check` verifies in the CI lint job, `=off` skips); `justfile` recipes `fmt` / `api-doc` / `api-doc-check`. Dev-only — not part of the published package.
 
 ### Documentation (0.9.4 audit findings)
@@ -206,26 +206,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or warn under `iir-blur` is left to the maintainer.
 
 ### Changed
-- Refreshed `Cargo.lock` within the existing requirements, third-party only (f4cb8d7). `magetypes` (0.9.26) and `zenbench` (0.1.7) were pinned back to the versions the lock already held — they are zen-family crates whose requirements are being re-governed elsewhere — and every other zen-family entry was already at its ceiling. Third-party movers include `cc` 1.2.57 → 1.4.4, `rayon` 1.11.0 → 1.12.0, `libc` 0.2.183 → 0.2.189, `imgref` 1.12.0 → 1.12.3, `bytemuck` 1.25.0 → 1.25.2, `clap` 4.6.0 → 4.6.6, `flate2` 1.1.9 → 1.1.10, `fs4` 0.13.1 → 1.1.0, `shlex` 1.3.0 → 2.0.1. **Every score-parity suite was run before and after with identical results** — `reference_parity` (5), `cross_arch_parity` (2), `strip_parity` (4), `conformance` (11), `linear_planes_parity` (20) — so no score moved. `png`, `approx` and `proptest`, the crates that feed pixels and tolerances into those tests, did not move at all.
-- Bumped `colored` 2.1 → 3.1.1 (1f2b131). CLI-only dependency; compiles with no source change, and 3.1.1's `rust-version` of 1.80 is below the workspace's 1.89. Note that `cargo outdated` did not surface this — over this workspace it reported only the `butteraugli-bench` section and never listed `butteraugli` or `butteraugli-cli`, so the gap was found by checking each direct requirement against the crates.io API by hand.
-- Third-party requirements are now written as full `x.y.z` rather than truncated (0f317a7): `clap` `"4.5"` → `"4.6.6"`, `image` `"0.25"` → `"0.25.10"`, `serde` `"1.0"` → `"1.0.229"`, `serde_json` `"1.0"` → `"1.0.151"`, `imgref` `"1.10"` → `"1.12.3"`, `rgb` `"0.8"` → `"0.8.53"` and `rayon` `"1.10"` → `"1.12.0"` at the workspace root; `png`, `approx`, `chrono`, `mozjpeg`, `jpeg-decoder` and `proptest` in `butteraugli`; `cc` and `bytemuck` in `butteraugli-bench`. Fifteen lines, each set to the version already resolved and tested against, so `Cargo.lock` is byte-identical after the edit. It raises the declared floor on a few (`imgref`, `rayon`, `proptest` most), which is additive rather than a semver break. **Every score-parity suite was re-run on this state** — `reference_parity` (5), `cross_arch_parity` (2), `strip_parity` (4), `conformance` (11), `linear_planes_parity` (20) — all identical, which matters here because `png`, `approx` and `proptest` are exactly the crates that feed pixels and tolerances into those tests.
-- Exclude `tests/` directories from published packages for both `butteraugli` and `butteraugli-cli`; local `cargo test` is unaffected (3b7afe7)
-- `ButteraugliReference::source_linear_rgb` (`#[doc(hidden)]`) now returns `None` for `new()`-built references — they store sRGB u8 instead of linear f32 after the memory fix below. The strip walker uses the new `source_linear_rgb_owned` accessor (also `#[doc(hidden)]`) which materialises the linear bytes from whichever storage form was retained — clones when `new_linear()`-built, LUT-converts when `new()`-built. External callers should not depend on either accessor's signature. (3e41f32)
-- Docs: crate-level "Input scaling and `intensity_target`" section documenting the exact contract (linear 1.0 → `intensity_target` nits, default 80 = SDR; >1.0 accepted for HDR; negatives clamped; NaN/Inf rejected); corrected stale "minimum 8x8" / phantom `cli`-feature claims; README badges, strip-API section, complete feature list. (5f1791b, 6afdf90, 9ea9684)
+- Refreshed `Cargo.lock` within the existing requirements, third-party only (30be543). `magetypes` (0.9.26) and `zenbench` (0.1.7) were pinned back to the versions the lock already held — they are zen-family crates whose requirements are being re-governed elsewhere — and every other zen-family entry was already at its ceiling. Third-party movers include `cc` 1.2.57 → 1.4.4, `rayon` 1.11.0 → 1.12.0, `libc` 0.2.183 → 0.2.189, `imgref` 1.12.0 → 1.12.3, `bytemuck` 1.25.0 → 1.25.2, `clap` 4.6.0 → 4.6.6, `flate2` 1.1.9 → 1.1.10, `fs4` 0.13.1 → 1.1.0, `shlex` 1.3.0 → 2.0.1. **Every score-parity suite was run before and after with identical results** — `reference_parity` (5), `cross_arch_parity` (2), `strip_parity` (4), `conformance` (11), `linear_planes_parity` (20) — so no score moved. `png`, `approx` and `proptest`, the crates that feed pixels and tolerances into those tests, did not move at all.
+- Bumped `colored` 2.1 → 3.1.1 (97e9ce9). CLI-only dependency; compiles with no source change, and 3.1.1's `rust-version` of 1.80 is below the workspace's 1.89. Note that `cargo outdated` did not surface this — over this workspace it reported only the `butteraugli-bench` section and never listed `butteraugli` or `butteraugli-cli`, so the gap was found by checking each direct requirement against the crates.io API by hand.
+- Third-party requirements are now written as full `x.y.z` rather than truncated (7f1aa4d): `clap` `"4.5"` → `"4.6.6"`, `image` `"0.25"` → `"0.25.10"`, `serde` `"1.0"` → `"1.0.229"`, `serde_json` `"1.0"` → `"1.0.151"`, `imgref` `"1.10"` → `"1.12.3"`, `rgb` `"0.8"` → `"0.8.53"` and `rayon` `"1.10"` → `"1.12.0"` at the workspace root; `png`, `approx`, `chrono`, `mozjpeg`, `jpeg-decoder` and `proptest` in `butteraugli`; `cc` and `bytemuck` in `butteraugli-bench`. Fifteen lines, each set to the version already resolved and tested against, so `Cargo.lock` is byte-identical after the edit. It raises the declared floor on a few (`imgref`, `rayon`, `proptest` most), which is additive rather than a semver break. **Every score-parity suite was re-run on this state** — `reference_parity` (5), `cross_arch_parity` (2), `strip_parity` (4), `conformance` (11), `linear_planes_parity` (20) — all identical, which matters here because `png`, `approx` and `proptest` are exactly the crates that feed pixels and tolerances into those tests.
+- Exclude `tests/` directories from published packages for both `butteraugli` and `butteraugli-cli`; local `cargo test` is unaffected (3f0e69a)
+- `ButteraugliReference::source_linear_rgb` (`#[doc(hidden)]`) now returns `None` for `new()`-built references — they store sRGB u8 instead of linear f32 after the memory fix below. The strip walker uses the new `source_linear_rgb_owned` accessor (also `#[doc(hidden)]`) which materialises the linear bytes from whichever storage form was retained — clones when `new_linear()`-built, LUT-converts when `new()`-built. External callers should not depend on either accessor's signature. (ae33373)
+- Docs: crate-level "Input scaling and `intensity_target`" section documenting the exact contract (linear 1.0 → `intensity_target` nits, default 80 = SDR; >1.0 accepted for HDR; negatives clamped; NaN/Inf rejected); corrected stale "minimum 8x8" / phantom `cli`-feature claims; README badges, strip-API section, complete feature list. (0e58cab, 6afdf90, 84777ad)
 - Docs (`butteraugli-cli` README): "Interpreting the score" now states the quantitative meaning of the printed number — 0 = identical, lower = better, **unbounded above**, and that it is the **max-norm (p = ∞)** aggregation (worst region, not average) with `--pnorm` for the libjxl 3-norm — plus that scores depend on the assumed viewing luminance (`--intensity-target`, default 80 nits) and a fixed pixels-per-degree, so they are not comparable across different image resolutions. Also makes the `REFERENCE`-then-`DISTORTED` argument order, the same-dimensions requirement, and the accepted PNG/JPEG input formats explicit. (4536677)
-- Tests: the two corpus-dependent conformance tests are now gated behind a new test-only `corpus-tests` feature instead of silently skipping at runtime when `JPEGLI_TESTDATA` is absent; with the feature on, missing data fails loudly. CI compiles them (`--no-run`) so they can't rot. (63a13de, aba2e25)
+- Tests: the two corpus-dependent conformance tests are now gated behind a new test-only `corpus-tests` feature instead of silently skipping at runtime when `JPEGLI_TESTDATA` is absent; with the feature on, missing data fails loudly. CI compiles them (`--no-run`) so they can't rot. (9e46e3a, a9e913e)
 - Docs: README overhaul — added a `## Quick start`; documented the new `ButteraugliReference` memory introspection (`estimated_reference_bytes` / `precompute_bytes` / `memory_bytes`) and lifecycle (`shrink_to_fit` / `drop_strip_source`) methods plus the `from_srgb` / `from_linear` constructors and the full strip/cancellation API surface; refreshed the badge row (MSRV, `#license`); rendered the crosslink footer; split a badge-free `README.crates.md` for crates.io (`readme = "../README.crates.md"`); and added `benchmarks/README.md` documenting the committed speed (vs libjxl C++) and strip-vs-full memory A/B methodology.
 
 ### Removed
-- Dead crate-private `src/xyb.rs` module deleted — it implemented the JPEG XL *codec's* cbrt-based XYB transform, not butteraugli's own opsin transform (`opsin.rs`), had zero callers anywhere in the repo, and its docs misleadingly described the cbrt transform as "used by butteraugli". Its three `XYB_*` consts in `consts.rs` (referenced only by it) went with it. The module itself was `pub(crate)` and never exported, **but the three consts were not**: `consts::XYB_OPSIN_ABSORBANCE_MATRIX`, `consts::XYB_OPSIN_ABSORBANCE_BIAS` and `consts::XYB_NEG_OPSIN_ABSORBANCE_BIAS_CBRT` were reachable under the `internals` feature in 0.9.3, so this is a **breaking change to the `internals` surface** — `cargo semver-checks -p butteraugli --baseline-version 0.9.3` reports `pub_module_level_const_missing` for exactly those three. It is *not* a break of the default surface: with `--default-features`, semver-checks reports "no semver update required" (196/196 checks pass, 0 fail). Shipping it in a 0.9.x release is a deliberate call — `internals` carries no compatibility promise, and the 2026-08-28 consumer audit found no external user of it (`docs/MIGRATION_0.9.4.md` §1.1). The earlier wording of this entry said "no public API impact", which was wrong about the consts. (c645a39)
-- `butteraugli::reference_data` (`#[doc(hidden)]`, 10.9k lines of auto-generated C++ reference scores) moved out of the library into `tests/common/` — it was consumed only by `tests/reference_parity.rs` and shipped as dead weight in the published crate (139 KB → 96 KB package). It was documented as internal test infrastructure; no known external consumer. (601bd9a)
-- `test_cpp_butteraugli_comparison` stub removed from the conformance suite — it never performed the C++ comparison its name promised (TODO body, unused cjpegli handle, println-only). Real parity coverage: `tests/reference_parity.rs` (908 `butteraugli_main` cases) + the cpp-parity suites. (63a13de)
+- Dead crate-private `src/xyb.rs` module deleted — it implemented the JPEG XL *codec's* cbrt-based XYB transform, not butteraugli's own opsin transform (`opsin.rs`), had zero callers anywhere in the repo, and its docs misleadingly described the cbrt transform as "used by butteraugli". Its three `XYB_*` consts in `consts.rs` (referenced only by it) went with it. The module itself was `pub(crate)` and never exported, **but the three consts were not**: `consts::XYB_OPSIN_ABSORBANCE_MATRIX`, `consts::XYB_OPSIN_ABSORBANCE_BIAS` and `consts::XYB_NEG_OPSIN_ABSORBANCE_BIAS_CBRT` were reachable under the `internals` feature in 0.9.3, so this is a **breaking change to the `internals` surface** — `cargo semver-checks -p butteraugli --baseline-version 0.9.3` reports `pub_module_level_const_missing` for exactly those three. It is *not* a break of the default surface: with `--default-features`, semver-checks reports "no semver update required" (196/196 checks pass, 0 fail). Shipping it in a 0.9.x release is a deliberate call — `internals` carries no compatibility promise, and the 2026-08-28 consumer audit found no external user of it (`docs/MIGRATION_0.9.4.md` §1.1). The earlier wording of this entry said "no public API impact", which was wrong about the consts. (28280ff)
+- `butteraugli::reference_data` (`#[doc(hidden)]`, 10.9k lines of auto-generated C++ reference scores) moved out of the library into `tests/common/` — it was consumed only by `tests/reference_parity.rs` and shipped as dead weight in the published crate (139 KB → 96 KB package). It was documented as internal test infrastructure; no known external consumer. (1d049e6)
+- `test_cpp_butteraugli_comparison` stub removed from the conformance suite — it never performed the C++ comparison its name promised (TODO body, unused cjpegli handle, println-only). Real parity coverage: `tests/reference_parity.rs` (908 `butteraugli_main` cases) + the cpp-parity suites. (9e46e3a)
 
 ### Fixed
-- **`iir-blur` stride fix restored after being lost in the 0.9.3 merge.** The W44-phase3-B8 fix (579e91a: stride-aware row addressing in the IIR passes so stale pooled padding can't leak into the visible region) was silently reverted by merge 6e3a7bd — 0.9.3 shipped with `--features iir-blur` nondeterministic across `compare_linear_planar` calls and failing its own regression tests. blur_iir.rs restored from the fix commit (including the `iir_stride_vs_width_repro` test that vanished with it); iir-blur lib tests 87 pass + 2 fail → 90 pass. Default FIR path: zero source change. (ae50608)
-- clippy `-D warnings` now green across every feature combo (default, `iir-blur`, `internals`, `unsafe-performance`, all-combined) — CI only linted the default set, so the gated combos had rotted. Includes removing the never-called `ImageF::{get,set,row,row_mut}_unchecked` accessors (`unsafe-performance`-gated; Malta uses its own pre-validated slice access). (58c665d)
-- CI: `cargo fmt` over the unformatted reflect-pad commit; `Self::`-qualified the two broken `compare_linear_planar` intra-doc links that failed the Documentation job; `strip_parity` suite (11 tests) added to the CI test matrix — it was never wired in when the 0.9.3 strip API shipped. (5f1791b, 6afdf90, aba2e25)
-- **+18% warm-ref peak-heap regression at 16-40 MP** introduced in 0.9.3. (3e41f32) The 0.9.3 strip-API work added a 12 B/pixel linear-f32 source clone to every `new()`/`new_linear()`-built `ButteraugliReference`, on top of a `BufferPool` cap of 48 that allowed the persistent reference pool to retain up to ~3.2 GB of full-image planes at 16 MP. CPU sweep on 2026-05-28 (`benchmarks/heaptrack/summary*.tsv`) measured warm-ref peak heap 3.81 GB vs cold 3.26 GB at 16 MP (+16.9 %), 8.71 GB vs 7.34 GB at 40 MP (+18.7 %). 0.9.4 fixes this in two steps that together restore warm-ref ≤ cold-path peak heap at every measured size:
+- **`iir-blur` stride fix restored after being lost in the 0.9.3 merge.** The W44-phase3-B8 fix (24cf66a: stride-aware row addressing in the IIR passes so stale pooled padding can't leak into the visible region) was silently reverted by merge 6e3a7bd — 0.9.3 shipped with `--features iir-blur` nondeterministic across `compare_linear_planar` calls and failing its own regression tests. blur_iir.rs restored from the fix commit (including the `iir_stride_vs_width_repro` test that vanished with it); iir-blur lib tests 87 pass + 2 fail → 90 pass. Default FIR path: zero source change. (e4f96e7)
+- clippy `-D warnings` now green across every feature combo (default, `iir-blur`, `internals`, `unsafe-performance`, all-combined) — CI only linted the default set, so the gated combos had rotted. Includes removing the never-called `ImageF::{get,set,row,row_mut}_unchecked` accessors (`unsafe-performance`-gated; Malta uses its own pre-validated slice access). (a263d2a)
+- CI: `cargo fmt` over the unformatted reflect-pad commit; `Self::`-qualified the two broken `compare_linear_planar` intra-doc links that failed the Documentation job; `strip_parity` suite (11 tests) added to the CI test matrix — it was never wired in when the 0.9.3 strip API shipped. (0e58cab, 6afdf90, a9e913e)
+- **+18% warm-ref peak-heap regression at 16-40 MP** introduced in 0.9.3. (ae33373) The 0.9.3 strip-API work added a 12 B/pixel linear-f32 source clone to every `new()`/`new_linear()`-built `ButteraugliReference`, on top of a `BufferPool` cap of 48 that allowed the persistent reference pool to retain up to ~3.2 GB of full-image planes at 16 MP. CPU sweep on 2026-05-28 (`benchmarks/heaptrack/summary*.tsv`) measured warm-ref peak heap 3.81 GB vs cold 3.26 GB at 16 MP (+16.9 %), 8.71 GB vs 7.34 GB at 40 MP (+18.7 %). 0.9.4 fixes this in two steps that together restore warm-ref ≤ cold-path peak heap at every measured size:
   - `new()`-built references now retain the original `Vec<u8>` sRGB bytes (3 B/pixel) instead of cloning the pre-converted linear `Vec<f32>` (12 B/pixel). `compare_strip` re-derives the linear bytes on demand via the same `SRGB_TO_LINEAR_LUT` it already applies to the distorted side. `new_linear()`-built references store the input as `Vec<f32>` as before (no compression opportunity beyond clone elision). At 16 MP this saves 192 MB of persistent footprint per reference; at 40 MP, 480 MB.
   - `BufferPool::put` cap reduced 48 → 8 buffers. The original 48-cap was sized for the parallel join's worst-case concurrent buffer count plus headroom, but in practice the persistent reference's pool fills to its cap between compares and holds those buffers through the next compare's peak. 8 is sufficient to skip the mmap/munmap churn within a single `compare` call (validated by three-trial heaptrack measurement) while preventing the persistent pool footprint from dominating heap.
 - Post-fix three-trial median peak heap on the `cpu-profile` driver:
@@ -238,7 +238,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Wall time is unchanged from 0.9.3 (within run-to-run variance). The warm-ref path remains slower than cold-path on a single compare (the precompute cost is wasted on N=1) and faster per-amortized-call at N ≥ 2, as designed.
 - rustdoc: dropped two `precompute` doc links that pointed at private items and
-  failed the Documentation job. (74fb6e0)
+  failed the Documentation job. (6a7b473)
 - clippy + rustdoc green on current stable across architectures: 12
   `needless_borrow` in the aarch64 NEON gaussian paths (invisible to CI's x86
   lint), `dead_code` on `malta::load_16` (its only callers are the
@@ -249,9 +249,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `chunks_exact_to_as_chunks` sites carry crate-level allows with the reason
   inline: `f32::midpoint` is not bit-identical to `(a + b) * 0.5` below
   `2 * f32::MIN_POSITIVE` and these are the libjxl-parity formulas, and the
-  `chunks_exact` sites are the callgrind-tuned SIMD inner loops. (e5ffd22,
-  209360c)
-- 7 clippy `allow` attributes that suppressed nothing were removed. (791d08d)
+  `chunks_exact` sites are the callgrind-tuned SIMD inner loops. (1df644c,
+  245f576)
+- 7 clippy `allow` attributes that suppressed nothing were removed. (bafd741)
 - `dead_code` on `malta::load_8`: its callers are all gated to x86_64 (AVX2),
   aarch64 (NEON) or wasm32 (simd128), so the helper now carries the same gate
   instead of sitting dead on i686 and armv7 — both supported CI targets. Same
@@ -259,7 +259,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compile the library warning-free with every feature combination.
 - Repo hygiene: the transient `Cargo.toml.original.txt` apidoc-runner backup is
   gone and gitignored; CI cancels superseded runs via a concurrency group.
-  (2f91e77, cd7254b)
+  (2110bd9, 6f18ef4)
 
 ## [0.9.3] - 2026-05-28
 
@@ -298,7 +298,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and quality output. JSON output always includes the `pnorm_3` field
   regardless of the flag.
 - `iir-blur` cargo feature — Charalampidis 2016 recursive Gaussian as an O(N)
-  per-pixel alternative to the FIR separable convolution (a62453a, ef750a3).
+  per-pixel alternative to the FIR separable convolution (8e32de6, 4284aa5).
   Off by default. Real-photo parity vs FIR: 0.1–5% relative score deviation
   (mean ~2%, GB82 corpus Q75 576×576). Tiny synthetic images deviate widely
   because the IIR uses zero-padding while FIR uses clamp-to-edge — unsuitable
