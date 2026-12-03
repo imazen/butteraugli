@@ -5,7 +5,7 @@
 
 use imgref::ImgVec;
 use std::ops::{Index, IndexMut};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// Largest padded plane used by Malta and transposed blur, in bytes.
 pub(crate) fn padded_plane_bytes(width: usize, height: usize) -> Option<usize> {
@@ -40,7 +40,11 @@ pub struct BufferPool {
 
 impl core::fmt::Debug for BufferPool {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let count = self.buffers.lock().unwrap().len();
+        let count = self
+            .buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         f.debug_struct("BufferPool")
             .field("cached_buffers", &count)
             .field("max_buffers", &self.max_buffers)
@@ -80,7 +84,7 @@ impl BufferPool {
             self.max_buffers = MAX_CONFIGURED_POOL_BUFFERS;
             // Reference construction used an exact-shape, eight-buffer pool.
             // Trim its idle storage before the first configured comparison.
-            let mut pool = self.buffers.lock().unwrap();
+            let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
             let additional = MAX_CONFIGURED_POOL_BUFFERS.saturating_sub(pool.len());
             pool.reserve_exact(additional);
             while pool
@@ -100,7 +104,7 @@ impl BufferPool {
     ///
     /// With `unsafe-performance`, new allocations skip zero-fill entirely.
     pub(crate) fn take(&self, needed: usize) -> Vec<f32> {
-        let mut pool = self.buffers.lock().unwrap();
+        let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         // Exact shapes remain preferred. Configured comparison caches may
         // reuse padding-sized allocations within a scale, never full planes
         // for half-size inputs. Persistent construction remains exact-sized.
@@ -169,7 +173,7 @@ impl BufferPool {
     pub(crate) fn put(&self, buf: Vec<f32>) {
         // Preserve the default eight-buffer path without byte accounting.
         if self.max_bytes.is_none() {
-            let mut pool = self.buffers.lock().unwrap();
+            let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
             if pool.len() < self.max_buffers {
                 pool.push(buf);
             } else if let Some((idx, smallest)) =
@@ -188,7 +192,7 @@ impl BufferPool {
         {
             return; // An oversized plane must not evict smaller, usable buffers.
         }
-        let mut pool = self.buffers.lock().unwrap();
+        let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut displaced = Vec::new();
         loop {
             let retained: usize = pool.iter().map(|b| b.capacity() * size_of::<f32>()).sum();
@@ -220,7 +224,10 @@ impl BufferPool {
     /// Called by `ButteraugliReference::shrink_to_fit` to release the
     /// persistent pool footprint between batches.
     pub(crate) fn clear(&self) {
-        self.buffers.lock().unwrap().clear();
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Heap bytes currently retained by idle pooled buffers (sum of
@@ -230,7 +237,7 @@ impl BufferPool {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.buffers
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|b| b.capacity() * core::mem::size_of::<f32>())
             .sum()
@@ -703,12 +710,36 @@ impl IndexMut<usize> for Image3F {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn poisoned_pool_keeps_cached_planes_reusable() {
+        let pool = BufferPool::new();
+        pool.put(vec![3.0; 16]);
+        let result = std::panic::catch_unwind(|| {
+            let _guard = pool.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+            panic!("interrupt a scratch pool user");
+        });
+        assert!(result.is_err());
+        assert!(pool.buffers.is_poisoned());
+
+        assert_eq!(pool.take(16), vec![3.0; 16]);
+        pool.put(vec![2.0; 8]);
+        assert_eq!(pool.retained_bytes(), 8 * size_of::<f32>());
+        pool.clear();
+        assert_eq!(pool.retained_bytes(), 0);
+    }
+
+    #[test]
     fn full_pool_reuses_larger_planes_without_growing() {
         let pool = super::BufferPool::with_capacity(2);
         pool.put(vec![1.0; 4]);
         pool.put(vec![2.0; 8]);
         pool.put(vec![3.0; 16]);
-        assert_eq!(pool.buffers.lock().unwrap().len(), 2);
+        assert_eq!(
+            pool.buffers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            2
+        );
         assert_eq!(pool.take(16), vec![3.0; 16]);
         assert_eq!(pool.take(8), vec![2.0; 8]);
         let fresh = pool.take(4);
