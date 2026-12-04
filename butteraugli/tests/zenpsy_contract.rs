@@ -20,13 +20,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use butteraugli::{ButteraugliMetric, ButteraugliParams, Img, Numerics, RGB8, butteraugli};
+use butteraugli::{
+    ButteraugliMetric, ButteraugliParams, ButteraugliReference, Img, Numerics, RGB8, butteraugli,
+};
 use zenpsy_api::how_far::{Stop, StopOnly, StopReason};
 use zenpsy_api::zenpixels::{
     AlphaMode, ColorSpace, ContentLightLevel, DiffuseWhite, HdrMetadata, Orientation, PixelFormat,
-    PixelView, PlaneRole, Primaries, SampleLayout, SignalRange, Transfer, formats,
+    PixelView, PlanarView, PlaneFormat, PlaneRole, PlaneView, Primaries, SampleLayout,
+    SampleStride, SampleType, SignalRange, Transfer, formats,
 };
-use zenpsy_api::{Direction, ErrorKind, EvalOpts, Evaluation, Metric, prepare_reference, score};
+use zenpsy_api::{
+    Direction, ErrorKind, EvalOpts, Evaluation, Metric, PreparePlanarReference,
+    prepare_planar_reference, prepare_reference, score, score_planar,
+};
 
 fn synth_rgb(w: u32, h: u32, distort: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 3) as usize);
@@ -394,7 +400,7 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             transfer: Transfer::Srgb,
             range: SignalRange::Full,
             alpha: AlphaMode::Premultiplied,
-            white: None,
+            diffuse_white: None,
         },
     )
     .unwrap();
@@ -424,7 +430,7 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             transfer: Transfer::Linear,
             range: SignalRange::Full,
             alpha: AlphaMode::Opaque,
-            white: Some(DiffuseWhite::BT2408),
+            diffuse_white: Some(DiffuseWhite::BT2408),
         },
     )
     .unwrap();
@@ -440,7 +446,7 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             transfer: Transfer::Srgb,
             range: SignalRange::Full,
             alpha: AlphaMode::None,
-            white: None,
+            diffuse_white: None,
         },
     )
     .unwrap();
@@ -574,4 +580,503 @@ fn cancellation_during_subsampling_and_exact_warm_reuse() {
         assert_eq!(recovered.score().to_bits(), baseline.score().to_bits());
         assert_eq!(recovered.pnorm_3().to_bits(), baseline.pnorm_3().to_bits());
     }
+}
+
+fn synth_linear_planes_strided(
+    w: u32,
+    h: u32,
+    stride: usize,
+    distort: bool,
+) -> ([Vec<f32>; 3], Vec<[f32; 3]>) {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    assert!(stride >= w_us);
+    // Fill gutter padding with NaN to prove active-only reads and zero gutter contamination.
+    let mut r = vec![f32::NAN; stride * h_us];
+    let mut g = vec![f32::NAN; stride * h_us];
+    let mut b = vec![f32::NAN; stride * h_us];
+    let mut packed = Vec::with_capacity(w_us * h_us);
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let mut rv = ((x * 29 + y * 13 + 17) % 256) as f32 / 255.0;
+            let mut gv = ((x * 7 + y * 37 + 53) % 256) as f32 / 255.0;
+            let mut bv = (((x ^ y) * 19) % 256) as f32 / 255.0;
+            if distort {
+                rv = (rv + 0.03).min(1.0);
+                gv = (gv - 0.02).max(0.0);
+                bv = (bv + 0.025).min(1.0);
+            }
+            r[y * stride + x] = rv;
+            g[y * stride + x] = gv;
+            b[y * stride + x] = bv;
+            packed.push([rv, gv, bv]);
+        }
+    }
+    ([r, g, b], packed)
+}
+
+fn linear_rgb_color(alpha: AlphaMode) -> ColorSpace {
+    ColorSpace::Rgb {
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Linear,
+        range: SignalRange::Full,
+        alpha,
+        diffuse_white: None,
+    }
+}
+
+fn build_planar_rgb<'a>(
+    planes: &'a [Vec<f32>; 3],
+    w: u32,
+    h: u32,
+    stride: usize,
+    color: ColorSpace,
+) -> PlanarView<'a> {
+    let p_r = PlaneView::from_samples_strided(
+        &planes[0],
+        w,
+        h,
+        SampleStride(stride),
+        PlaneFormat::new(PlaneRole::R, SampleType::F32),
+    )
+    .unwrap();
+    let p_g = PlaneView::from_samples_strided(
+        &planes[1],
+        w,
+        h,
+        SampleStride(stride),
+        PlaneFormat::new(PlaneRole::G, SampleType::F32),
+    )
+    .unwrap();
+    let p_b = PlaneView::from_samples_strided(
+        &planes[2],
+        w,
+        h,
+        SampleStride(stride),
+        PlaneFormat::new(PlaneRole::B, SampleType::F32),
+    )
+    .unwrap();
+    PlanarView::new(w, h, &[p_r, p_g, p_b])
+        .unwrap()
+        .with_color(color)
+}
+
+#[test]
+fn planar_metadata_steering_key_determinism_and_memory_estimate() {
+    let params = ButteraugliParams::default();
+    let mut m = ButteraugliMetric::with_params(params.clone());
+    assert_eq!(m.steering_map_key(), Some("diffmap"));
+    assert_eq!(m.estimated_reference_bytes(0, 64), Some(0));
+    assert_eq!(
+        m.estimated_reference_bytes(64, 48),
+        Some(ButteraugliReference::estimated_reference_bytes(64, 48, &params) as u64)
+    );
+    assert_eq!(
+        m.estimated_reference_bytes(4, 5),
+        Some(ButteraugliReference::estimated_reference_bytes(8, 8, &params) as u64)
+    );
+
+    let (ref_planes, _) = synth_linear_planes_strided(32, 24, 40, false);
+    let ref_view = build_planar_rgb(&ref_planes, 32, 24, 40, linear_rgb_color(AlphaMode::None));
+    let prep = prepare_planar_reference(&mut m, &ref_view, EvalOpts::new()).unwrap();
+    assert!(prep.is_deterministic());
+}
+
+#[test]
+fn planar_strided_nan_gutter_lending_and_native_bit_exact_parity() {
+    let (w, h) = (48u32, 40u32);
+    let ref_stride = 64usize;
+    let cand_stride = 55usize;
+    let (ref_planes, ref_packed) = synth_linear_planes_strided(w, h, ref_stride, false);
+    let (cand_planes, cand_packed) = synth_linear_planes_strided(w, h, cand_stride, true);
+
+    let ref_planar = build_planar_rgb(
+        &ref_planes,
+        w,
+        h,
+        ref_stride,
+        linear_rgb_color(AlphaMode::None),
+    );
+    let cand_planar = build_planar_rgb(
+        &cand_planes,
+        w,
+        h,
+        cand_stride,
+        linear_rgb_color(AlphaMode::None),
+    );
+    let ref_pv = PixelView::from_typed(&ref_packed, w, h, &formats::RGBF32_LINEAR).unwrap();
+    let cand_pv = PixelView::from_typed(&cand_packed, w, h, &formats::RGBF32_LINEAR).unwrap();
+
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let params = ButteraugliParams::default().with_numerics(numerics);
+        let native_ref = ButteraugliReference::new_linear_planes(
+            [
+                Img::new_stride(ref_planes[0].as_slice(), w as usize, h as usize, ref_stride),
+                Img::new_stride(ref_planes[1].as_slice(), w as usize, h as usize, ref_stride),
+                Img::new_stride(ref_planes[2].as_slice(), w as usize, h as usize, ref_stride),
+            ],
+            params.clone(),
+        )
+        .unwrap();
+        let (native_score, native_p3, native_map) = native_ref
+            .compare_linear_planes_with(
+                [
+                    Img::new_stride(
+                        cand_planes[0].as_slice(),
+                        w as usize,
+                        h as usize,
+                        cand_stride,
+                    ),
+                    Img::new_stride(
+                        cand_planes[1].as_slice(),
+                        w as usize,
+                        h as usize,
+                        cand_stride,
+                    ),
+                    Img::new_stride(
+                        cand_planes[2].as_slice(),
+                        w as usize,
+                        h as usize,
+                        cand_stride,
+                    ),
+                ],
+                &zenpsy_api::how_far::Unstoppable,
+                |s, p3, map| {
+                    let mut v = Vec::with_capacity((w * h) as usize);
+                    for row in map.rows() {
+                        v.extend_from_slice(row);
+                    }
+                    (s, p3, v)
+                },
+            )
+            .unwrap();
+
+        let mut m = ButteraugliMetric::with_params(params);
+
+        // Packed PixelView baseline
+        let packed_eval = score(
+            &mut m,
+            &ref_pv,
+            &cand_pv,
+            EvalOpts::new().with_map("diffmap"),
+        )
+        .unwrap();
+
+        // Cold planar score-only & diffmap
+        let cold_score_only =
+            score_planar(&mut m, &ref_planar, &cand_planar, EvalOpts::new()).unwrap();
+        assert_eq!(cold_score_only.maps().count(), 0);
+        assert_eq!(cold_score_only.score().to_bits(), native_score.to_bits());
+        assert_eq!(cold_score_only.pnorm_3().to_bits(), native_p3.to_bits());
+
+        let cold_map = score_planar(
+            &mut m,
+            &ref_planar,
+            &cand_planar,
+            EvalOpts::new().with_map("diffmap"),
+        )
+        .unwrap();
+        assert_eq!(cold_map.score().to_bits(), native_score.to_bits());
+        assert_eq!(cold_map.pnorm_3().to_bits(), native_p3.to_bits());
+        assert_eq!(cold_map.score().to_bits(), packed_eval.score().to_bits());
+        assert_eq!(
+            cold_map.pnorm_3().to_bits(),
+            packed_eval.pnorm_3().to_bits()
+        );
+
+        // Warm planar + zero-copy lending (both score-only and diffmap) + release_scratch
+        let mut prep = prepare_planar_reference(&mut m, &ref_planar, EvalOpts::new()).unwrap();
+        let warm_owned = prep
+            .score(&cand_planar, EvalOpts::new().with_map("diffmap"))
+            .unwrap();
+        assert_eq!(warm_owned.score().to_bits(), native_score.to_bits());
+        assert_eq!(warm_owned.pnorm_3().to_bits(), native_p3.to_bits());
+
+        // Lending score-only yields zero maps and exact scores.
+        prep.with_evaluation(&cand_planar, EvalOpts::new(), |eval| {
+            let mut map_count = 0usize;
+            eval.visit_maps(&mut |_| map_count += 1);
+            assert_eq!(map_count, 0);
+            assert!(eval.map("diffmap").is_none());
+            assert_eq!(
+                eval.score("butteraugli_max").unwrap().value.to_bits(),
+                native_score.to_bits()
+            );
+            assert_eq!(
+                eval.score("butteraugli_pnorm3").unwrap().value.to_bits(),
+                native_p3.to_bits()
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Lending with diffmap matches native_map bit-for-bit on every pixel.
+        for opts in [
+            EvalOpts::new().with_map("diffmap"),
+            EvalOpts::new().with_native_map(),
+        ] {
+            prep.with_evaluation(&cand_planar, opts, |eval| {
+                let map = eval.map("diffmap").expect("diffmap lent");
+                assert_eq!((map.width(), map.height()), (w, h));
+                let mut lent = Vec::with_capacity((w * h) as usize);
+                for y in 0..h {
+                    lent.extend_from_slice(map.f32_row(y).expect("f32 diffmap row"));
+                }
+                assert_eq!(lent.len(), native_map.len());
+                for (i, (&got, &want)) in lent.iter().zip(native_map.iter()).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{numerics:?}: diffmap pixel {i} mismatch"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Release transient scratch and re-evaluate cleanly.
+        prep.release_scratch();
+        let after_release = prep.score(&cand_planar, EvalOpts::new()).unwrap();
+        assert_eq!(after_release.score().to_bits(), native_score.to_bits());
+        assert_eq!(after_release.pnorm_3().to_bits(), native_p3.to_bits());
+    }
+}
+
+#[test]
+fn planar_tiny_image_matches_packed_bit_for_bit() {
+    let (w, h) = (4u32, 5u32);
+    let stride = 7usize;
+    let (ref_planes, ref_packed) = synth_linear_planes_strided(w, h, stride, false);
+    let (cand_planes, cand_packed) = synth_linear_planes_strided(w, h, stride, true);
+
+    let ref_planar = build_planar_rgb(&ref_planes, w, h, stride, linear_rgb_color(AlphaMode::None));
+    let cand_planar = build_planar_rgb(
+        &cand_planes,
+        w,
+        h,
+        stride,
+        linear_rgb_color(AlphaMode::None),
+    );
+    let ref_pv = PixelView::from_typed(&ref_packed, w, h, &formats::RGBF32_LINEAR).unwrap();
+    let cand_pv = PixelView::from_typed(&cand_packed, w, h, &formats::RGBF32_LINEAR).unwrap();
+
+    let mut m = ButteraugliMetric::new();
+    let packed = score(
+        &mut m,
+        &ref_pv,
+        &cand_pv,
+        EvalOpts::new().with_map("diffmap"),
+    )
+    .unwrap();
+    let mut prep = prepare_planar_reference(&mut m, &ref_planar, EvalOpts::new()).unwrap();
+    let owned = prep
+        .score(&cand_planar, EvalOpts::new().with_map("diffmap"))
+        .unwrap();
+    assert_eq!(owned.score().to_bits(), packed.score().to_bits());
+    assert_eq!(owned.pnorm_3().to_bits(), packed.pnorm_3().to_bits());
+    let dm = owned.diffmap().unwrap();
+    assert_eq!((dm.width(), dm.height()), (w as usize, h as usize));
+
+    prep.with_evaluation(&cand_planar, EvalOpts::new().with_map("diffmap"), |eval| {
+        let map = eval.map("diffmap").unwrap();
+        assert_eq!((map.width(), map.height()), (w, h));
+        assert_eq!(
+            eval.score("butteraugli_max").unwrap().value.to_bits(),
+            packed.score().to_bits()
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn planar_strict_ingress_refusals_and_cancellation() {
+    let (w, h) = (16u32, 16u32);
+    let (planes, _) = synth_linear_planes_strided(w, h, w as usize, false);
+    let valid = build_planar_rgb(&planes, w, h, w as usize, linear_rgb_color(AlphaMode::None));
+    let mut m = ButteraugliMetric::new();
+
+    // 1. sRGB transfer refused on planar linear ingress.
+    let srgb_color = ColorSpace::Rgb {
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Srgb,
+        range: SignalRange::Full,
+        alpha: AlphaMode::None,
+        diffuse_white: None,
+    };
+    let srgb_planar = build_planar_rgb(&planes, w, h, w as usize, srgb_color);
+    let err = score_planar(&mut m, &srgb_planar, &srgb_planar, EvalOpts::new()).unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
+
+    // 2. BT.2020 primaries refused.
+    let bt2020 = ColorSpace::Rgb {
+        primaries: Primaries::Bt2020,
+        transfer: Transfer::Linear,
+        range: SignalRange::Full,
+        alpha: AlphaMode::None,
+        diffuse_white: None,
+    };
+    let bt2020_planar = build_planar_rgb(&planes, w, h, w as usize, bt2020);
+    let err = score_planar(&mut m, &bt2020_planar, &bt2020_planar, EvalOpts::new()).unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
+
+    // 3. Narrow range refused.
+    let narrow = valid.clone().with_range_override(SignalRange::Narrow);
+    let err = score_planar(&mut m, &narrow, &narrow, EvalOpts::new()).unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
+
+    // 4. u8 plane refused.
+    let u8_buf = vec![128u8; (w * h) as usize];
+    let p_r = PlaneView::from_samples(
+        &u8_buf,
+        w,
+        h,
+        PlaneFormat::new(PlaneRole::R, SampleType::U8),
+    )
+    .unwrap();
+    let p_g = PlaneView::from_samples(
+        &u8_buf,
+        w,
+        h,
+        PlaneFormat::new(PlaneRole::G, SampleType::U8),
+    )
+    .unwrap();
+    let p_b = PlaneView::from_samples(
+        &u8_buf,
+        w,
+        h,
+        PlaneFormat::new(PlaneRole::B, SampleType::U8),
+    )
+    .unwrap();
+    let u8_planar = PlanarView::new(w, h, &[p_r, p_g, p_b])
+        .unwrap()
+        .with_color(linear_rgb_color(AlphaMode::None));
+    let err = score_planar(&mut m, &u8_planar, &u8_planar, EvalOpts::new()).unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
+
+    // 5. Premultiplied alpha refused, translucent straight alpha refused, opaque straight accepted.
+    fn mk_rgba<'a>(
+        planes: &'a [Vec<f32>; 3],
+        alpha_samples: &'a [f32],
+        w: u32,
+        h: u32,
+        mode: AlphaMode,
+    ) -> PlanarView<'a> {
+        let pr = PlaneView::from_samples(
+            &planes[0],
+            w,
+            h,
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+        )
+        .unwrap();
+        let pg = PlaneView::from_samples(
+            &planes[1],
+            w,
+            h,
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+        )
+        .unwrap();
+        let pb = PlaneView::from_samples(
+            &planes[2],
+            w,
+            h,
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        )
+        .unwrap();
+        let pa = PlaneView::from_samples(
+            alpha_samples,
+            w,
+            h,
+            PlaneFormat::new(PlaneRole::Alpha, SampleType::F32),
+        )
+        .unwrap();
+        PlanarView::new(w, h, &[pr, pg, pb, pa])
+            .unwrap()
+            .with_color(linear_rgb_color(mode))
+    }
+    let mut alpha_buf = vec![1.0f32; (w * h) as usize];
+    let opaque_straight = mk_rgba(&planes, &alpha_buf, w, h, AlphaMode::Straight);
+    assert_eq!(
+        score_planar(&mut m, &opaque_straight, &opaque_straight, EvalOpts::new())
+            .unwrap()
+            .score(),
+        0.0
+    );
+    let premul = mk_rgba(&planes, &alpha_buf, w, h, AlphaMode::Premultiplied);
+    assert_eq!(
+        score_planar(&mut m, &premul, &premul, EvalOpts::new())
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
+    alpha_buf[5] = 0.5;
+    let translucent = mk_rgba(&planes, &alpha_buf, w, h, AlphaMode::Straight);
+    assert_eq!(
+        score_planar(&mut m, &translucent, &translucent, EvalOpts::new())
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
+
+    // 6. Non-identity orientation & HDR metadata refused.
+    let rotated = valid.clone().with_orientation(Orientation::Rotate90);
+    assert_eq!(
+        score_planar(&mut m, &rotated, &rotated, EvalOpts::new())
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
+    let with_hdr = valid.clone().with_hdr(HdrMetadata::new(
+        Some(ContentLightLevel::new(1000, 400)),
+        None,
+    ));
+    assert_eq!(
+        score_planar(&mut m, &with_hdr, &with_hdr, EvalOpts::new())
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
+
+    // 7. Unknown map name refused as NoMap.
+    assert_eq!(
+        score_planar(&mut m, &valid, &valid, EvalOpts::new().with_map("bogus"))
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::NoMap
+    );
+
+    // 8. Non-finite active sample refused as InvalidInput.
+    let mut nan_planes = planes.clone();
+    nan_planes[1][7] = f32::NAN;
+    let nan_planar = build_planar_rgb(
+        &nan_planes,
+        w,
+        h,
+        w as usize,
+        linear_rgb_color(AlphaMode::None),
+    );
+    assert_eq!(
+        score_planar(&mut m, &nan_planar, &valid, EvalOpts::new())
+            .unwrap_err()
+            .error()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // 9. Cancelled Pulse surfaces Stopped(TimedOut).
+    let cancelled = StopOnly::new(OneShotTimeoutStop::new(0));
+    assert_eq!(
+        prepare_planar_reference(&mut m, &valid, EvalOpts::new().with_pulse(&cancelled))
+            .err()
+            .expect("cancelled prepare must fail")
+            .error()
+            .kind(),
+        ErrorKind::Stopped(StopReason::TimedOut)
+    );
 }

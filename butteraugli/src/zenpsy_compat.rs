@@ -21,12 +21,13 @@ use std::sync::OnceLock;
 use enough::{Stop, StopReason};
 use imgref::ImgVec;
 use zenpsy_api::zenpixels::{
-    AlphaMode, ColorSpace, Orientation, PixelView, PlaneFormat, PlaneRole, PlaneView, Primaries,
-    SampleLayout, SampleStride, SampleType, SignalRange, Transfer,
+    AlphaMode, ColorSpace, Orientation, PixelView, PlanarView, PlaneFormat, PlaneRole, PlaneView,
+    Primaries, SampleLayout, SampleStride, SampleType, SignalRange, Transfer,
 };
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, MapGrid, MapRequest, MapView, Metric, MetricError,
-    MetricId, MetricResult, PrepareReference, Score, ScoreSpec, WarmReference, fail, whereat,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, MapGrid, MapRequest, MapView,
+    Metric, MetricError, MetricId, MetricResult, PlanarMetric, PlanarWarmReference,
+    PreparePlanarReference, PrepareReference, Score, ScoreSpec, WarmReference, fail, whereat,
 };
 
 use crate::{
@@ -184,6 +185,39 @@ impl Evaluation for ButteraugliEvaluation {
     }
 }
 
+struct BorrowedButteraugliEval<'a> {
+    score: f64,
+    pnorm_3: f64,
+    diffmap: Option<imgref::ImgRef<'a, f32>>,
+}
+
+impl Evaluation for BorrowedButteraugliEval<'_> {
+    fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+        [
+            Score::new(&BUTTERAUGLI_MAX_SPEC, self.score),
+            Score::new(&BUTTERAUGLI_PNORM3_SPEC, self.pnorm_3),
+        ]
+        .into_iter()
+    }
+
+    fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
+        self.diffmap.iter().filter_map(|dm| {
+            let w = u32::try_from(dm.width()).ok()?;
+            let h = u32::try_from(dm.height()).ok()?;
+            let plane = PlaneView::from_samples_strided(
+                dm.buf(),
+                w,
+                h,
+                SampleStride(dm.stride()),
+                PlaneFormat::new(PlaneRole::extra(0), SampleType::F32),
+            )
+            .ok()?;
+            let grid = MapGrid::new(w, h).ok()?;
+            Some(MapView::new(&BUTTERAUGLI_DIFFMAP_SPEC, plane, grid))
+        })
+    }
+}
+
 /// Owned prepared Butteraugli reference for repeated `zenpsy-api` comparisons
 /// against one reference image.
 pub struct PreparedButteraugli {
@@ -207,6 +241,14 @@ impl std::fmt::Debug for PreparedButteraugli {
 
 impl WarmReference for PreparedButteraugli {
     type Output = ButteraugliEvaluation;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.reference.shrink_to_fit();
+    }
 
     fn evaluate(
         &mut self,
@@ -280,6 +322,10 @@ impl Metric for ButteraugliMetric {
             .with_config("hf_asymmetry", format!("{}", self.params.hf_asymmetry()))
             .with_config("xmul", format!("{}", self.params.xmul()))
             .with_config("single_resolution", self.params.single_resolution())
+    }
+
+    fn steering_map_key(&self) -> Option<&str> {
+        Some("diffmap")
     }
 
     fn evaluate(
@@ -361,6 +407,16 @@ impl Metric for ButteraugliMetric {
 impl PrepareReference for ButteraugliMetric {
     type Prepared<'a> = PreparedButteraugli;
 
+    fn estimated_reference_bytes(&self, width: u32, height: u32) -> Option<u64> {
+        if width == 0 || height == 0 {
+            return Some(0);
+        }
+        let pw = usize::try_from(width).ok()?.max(8);
+        let ph = usize::try_from(height).ok()?.max(8);
+        let bytes = ButteraugliReference::estimated_reference_bytes(pw, ph, &self.params);
+        u64::try_from(bytes).ok()
+    }
+
     fn warm_reference(
         &mut self,
         reference: &PixelView<'_>,
@@ -399,6 +455,556 @@ impl PrepareReference for ButteraugliMetric {
             reference,
         })
     }
+}
+
+impl PlanarMetric for ButteraugliMetric {
+    fn evaluate_planar(
+        &mut self,
+        reference: &PlanarView<'_>,
+        candidate: &PlanarView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let want_diffmap = validate_map_request(opts.map_request())?;
+        let latch = LatchingStop::new(opts.stop());
+        check_stop(&latch)?;
+        self.params
+            .validate()
+            .map_err(|e| map_butteraugli_error(e, &latch))?;
+
+        if reference.width() != candidate.width() || reference.height() != candidate.height() {
+            return fail(
+                MetricError::new(ErrorKind::DimensionMismatch)
+                    .with_metric("butteraugli")
+                    .with_message(format!(
+                        "image dimensions do not match: {}x{} vs {}x{}",
+                        reference.width(),
+                        reference.height(),
+                        candidate.width(),
+                        candidate.height()
+                    )),
+            );
+        }
+
+        let ref_planes = extract_linear_rgb_planes(reference, opts.max_pixels(), &latch)?;
+        let cand_planes = extract_linear_rgb_planes(candidate, opts.max_pixels(), &latch)?;
+        check_stop(&latch)?;
+
+        let prepared = ButteraugliReference::new_linear_planes_with_stop(
+            ref_planes.as_imgrefs(),
+            self.params.clone(),
+            &latch,
+        )
+        .map_err(|e| map_butteraugli_error(e, &latch))?;
+        check_stop(&latch)?;
+
+        let orig_w = ref_planes.orig_w;
+        let orig_h = ref_planes.orig_h;
+        let result = prepared
+            .compare_linear_planes_with_mode(
+                cand_planes.as_imgrefs(),
+                want_diffmap,
+                &latch,
+                |score, pnorm_3, maybe_map| ButteraugliResult {
+                    score,
+                    pnorm_3,
+                    diffmap: maybe_map.map(|m| copy_cropped_diffmap(m, orig_w, orig_h)),
+                },
+            )
+            .map_err(|e| map_butteraugli_error(e, &latch))?;
+        check_stop(&latch)?;
+
+        Ok(ButteraugliEvaluation { result })
+    }
+}
+
+impl PreparePlanarReference for ButteraugliMetric {
+    type PlanarPrepared = PreparedButteraugli;
+
+    fn estimated_reference_bytes(&self, width: u32, height: u32) -> Option<u64> {
+        if width == 0 || height == 0 {
+            return Some(0);
+        }
+        let pw = usize::try_from(width).ok()?.max(8);
+        let ph = usize::try_from(height).ok()?.max(8);
+        let bytes = ButteraugliReference::estimated_reference_bytes(pw, ph, &self.params);
+        u64::try_from(bytes).ok()
+    }
+
+    fn warm_planar_reference(
+        &mut self,
+        reference: &PlanarView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::PlanarPrepared> {
+        let _ = validate_map_request(opts.map_request())?;
+        let latch = LatchingStop::new(opts.stop());
+        check_stop(&latch)?;
+        self.params
+            .validate()
+            .map_err(|e| map_butteraugli_error(e, &latch))?;
+
+        let ref_planes = extract_linear_rgb_planes(reference, opts.max_pixels(), &latch)?;
+        check_stop(&latch)?;
+
+        let orig_w = ref_planes.orig_w;
+        let orig_h = ref_planes.orig_h;
+        let reference = ButteraugliReference::new_linear_planes_with_stop(
+            ref_planes.as_imgrefs(),
+            self.params.clone(),
+            &latch,
+        )
+        .map_err(|e| map_butteraugli_error(e, &latch))?;
+        check_stop(&latch)?;
+
+        Ok(PreparedButteraugli {
+            orig_w,
+            orig_h,
+            params: self.params.clone(),
+            reference,
+        })
+    }
+}
+
+impl PlanarWarmReference for PreparedButteraugli {
+    type Output = ButteraugliEvaluation;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.reference.shrink_to_fit();
+    }
+
+    fn evaluate_planar(
+        &mut self,
+        candidate: &PlanarView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let want_diffmap = validate_map_request(opts.map_request())?;
+        let latch = LatchingStop::new(opts.stop());
+        check_stop(&latch)?;
+
+        let cand_planes = self.extract_candidate_planes(candidate, opts.max_pixels(), &latch)?;
+        check_stop(&latch)?;
+
+        let orig_w = self.orig_w;
+        let orig_h = self.orig_h;
+        let result = self
+            .reference
+            .compare_linear_planes_with_mode(
+                cand_planes.as_imgrefs(),
+                want_diffmap,
+                &latch,
+                |score, pnorm_3, maybe_map| ButteraugliResult {
+                    score,
+                    pnorm_3,
+                    diffmap: maybe_map.map(|m| copy_cropped_diffmap(m, orig_w, orig_h)),
+                },
+            )
+            .map_err(|e| map_butteraugli_error(e, &latch))?;
+        check_stop(&latch)?;
+
+        Ok(ButteraugliEvaluation { result })
+    }
+
+    fn with_evaluation(
+        &mut self,
+        candidate: &PlanarView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(EvaluationRef<'_>),
+    ) -> MetricResult<()> {
+        let want_diffmap = validate_map_request(opts.map_request())?;
+        let latch = LatchingStop::new(opts.stop());
+        check_stop(&latch)?;
+
+        let cand_planes = self.extract_candidate_planes(candidate, opts.max_pixels(), &latch)?;
+        check_stop(&latch)?;
+
+        let orig_w = self.orig_w;
+        let orig_h = self.orig_h;
+        self.reference
+            .compare_linear_planes_with_mode(
+                cand_planes.as_imgrefs(),
+                want_diffmap,
+                &latch,
+                |score, pnorm_3, maybe_map| {
+                    let cropped = maybe_map.map(|m| m.sub_image(0, 0, orig_w, orig_h));
+                    let eval = BorrowedButteraugliEval {
+                        score,
+                        pnorm_3,
+                        diffmap: cropped,
+                    };
+                    consumer(EvaluationRef::new(&eval));
+                },
+            )
+            .map_err(|e| map_butteraugli_error(e, &latch))?;
+        check_stop(&latch)?;
+        Ok(())
+    }
+}
+
+impl PreparedButteraugli {
+    fn extract_candidate_planes<'a>(
+        &self,
+        candidate: &PlanarView<'a>,
+        max_pixels: Option<u64>,
+        latch: &LatchingStop<'_>,
+    ) -> MetricResult<LinearRgbPlanes<'a>> {
+        let cw = usize::try_from(candidate.width())
+            .map_err(|_| err_msg(ErrorKind::Resource, "width overflows usize"))?;
+        let ch = usize::try_from(candidate.height())
+            .map_err(|_| err_msg(ErrorKind::Resource, "height overflows usize"))?;
+        if cw != self.orig_w || ch != self.orig_h {
+            return fail(
+                MetricError::new(ErrorKind::DimensionMismatch)
+                    .with_metric("butteraugli")
+                    .with_message(format!(
+                        "candidate dimensions {cw}x{ch} do not match prepared reference {}x{}",
+                        self.orig_w, self.orig_h
+                    )),
+            );
+        }
+        extract_linear_rgb_planes(candidate, max_pixels, latch)
+    }
+}
+
+enum LinearRgbPlanesData<'a> {
+    Borrowed([imgref::ImgRef<'a, f32>; 3]),
+    Owned {
+        planes: [Vec<f32>; 3],
+        width: usize,
+        height: usize,
+    },
+}
+
+struct LinearRgbPlanes<'a> {
+    orig_w: usize,
+    orig_h: usize,
+    data: LinearRgbPlanesData<'a>,
+}
+
+impl LinearRgbPlanes<'_> {
+    fn as_imgrefs(&self) -> [imgref::ImgRef<'_, f32>; 3] {
+        match &self.data {
+            LinearRgbPlanesData::Borrowed(imgs) => *imgs,
+            LinearRgbPlanesData::Owned {
+                planes,
+                width,
+                height,
+            } => [
+                imgref::Img::new(planes[0].as_slice(), *width, *height),
+                imgref::Img::new(planes[1].as_slice(), *width, *height),
+                imgref::Img::new(planes[2].as_slice(), *width, *height),
+            ],
+        }
+    }
+}
+
+fn copy_cropped_diffmap(map: imgref::ImgRef<'_, f32>, orig_w: usize, orig_h: usize) -> ImgVec<f32> {
+    let sub = map.sub_image(0, 0, orig_w, orig_h);
+    let mut buf = Vec::with_capacity(orig_w * orig_h);
+    for row in sub.rows() {
+        buf.extend_from_slice(row);
+    }
+    ImgVec::new(buf, orig_w, orig_h)
+}
+
+#[track_caller]
+fn extract_linear_rgb_planes<'a>(
+    view: &PlanarView<'a>,
+    max_pixels: Option<u64>,
+    latch: &LatchingStop<'_>,
+) -> MetricResult<LinearRgbPlanes<'a>> {
+    check_stop(latch)?;
+
+    if view.orientation() != Orientation::Identity {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "pending non-identity orientation must be applied before scoring",
+        ));
+    }
+    if !view.hdr().is_empty() {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "HDR metadata is not accepted on Butteraugli SDR zenpsy-api ingress",
+        ));
+    }
+    if view.matrix_coefficients().is_some() {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "matrix-coded planar inputs are not accepted on Butteraugli linear RGB ingress",
+        ));
+    }
+
+    let Some(color) = view.color() else {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar input requires explicit BT.709 linear RGB ColorSpace metadata",
+        ));
+    };
+    let ColorSpace::Rgb {
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Linear,
+        range: color_range,
+        alpha: color_alpha,
+        diffuse_white: None,
+    } = *color
+    else {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar ingress requires full-range BT.709 linear RGB (no DiffuseWhite)",
+        ));
+    };
+
+    let range = view.effective_range().unwrap_or(color_range);
+    if range != SignalRange::Full {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar ingress requires full-range BT.709 linear RGB",
+        ));
+    }
+
+    let alpha = view.effective_alpha().unwrap_or(color_alpha);
+    let (expect_alpha_plane, check_opaque) = match alpha {
+        AlphaMode::None => (false, false),
+        AlphaMode::Opaque | AlphaMode::Undefined => (true, false),
+        AlphaMode::Straight => (true, true),
+        AlphaMode::Premultiplied => {
+            return Err(err_msg(
+                ErrorKind::UnsupportedInput,
+                "premultiplied alpha is not supported; composite onto an opaque matte first",
+            ));
+        }
+        _ => {
+            return Err(err_msg(
+                ErrorKind::UnsupportedInput,
+                "unsupported alpha mode for Butteraugli planar ingress",
+            ));
+        }
+    };
+
+    let w_u32 = view.width();
+    let h_u32 = view.height();
+    if w_u32 == 0 || h_u32 == 0 {
+        return Err(err_msg(
+            ErrorKind::TooSmall,
+            "image dimensions must be non-zero",
+        ));
+    }
+
+    let orig_w = usize::try_from(w_u32)
+        .map_err(|_| err_msg(ErrorKind::Resource, "width overflows usize"))?;
+    let orig_h = usize::try_from(h_u32)
+        .map_err(|_| err_msg(ErrorKind::Resource, "height overflows usize"))?;
+
+    if let Some(limit) = max_pixels {
+        let orig_px = u64::from(w_u32)
+            .checked_mul(u64::from(h_u32))
+            .ok_or_else(|| err_msg(ErrorKind::Resource, "pixel count overflow"))?;
+        if orig_px > limit {
+            return fail(
+                MetricError::new(ErrorKind::Resource)
+                    .with_metric("butteraugli")
+                    .with_message(format!(
+                        "image has {orig_px} active pixels ({orig_w}x{orig_h}), exceeding max_pixels={limit}"
+                    )),
+            );
+        }
+    }
+
+    let planes = view.planes();
+    let expected_count = if expect_alpha_plane { 4 } else { 3 };
+    if planes.len() != expected_count {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar ingress requires R, G, B (and optional Alpha) f32 planes",
+        ));
+    }
+
+    let mut r_plane: Option<&PlaneView<'a>> = None;
+    let mut g_plane: Option<&PlaneView<'a>> = None;
+    let mut b_plane: Option<&PlaneView<'a>> = None;
+    let mut a_plane: Option<&PlaneView<'a>> = None;
+
+    for p in planes {
+        let fmt = p.format();
+        if p.width() != w_u32
+            || p.height() != h_u32
+            || fmt.sample() != SampleType::F32
+            || fmt.packing().is_packed_word()
+            || fmt.subsampling_divisors() != (1, 1)
+        {
+            return Err(err_msg(
+                ErrorKind::UnsupportedInput,
+                "planar ingress requires full-resolution f32 planes without subsampling or bit-packing",
+            ));
+        }
+        match fmt.role() {
+            PlaneRole::R if r_plane.is_none() => r_plane = Some(p),
+            PlaneRole::G if g_plane.is_none() => g_plane = Some(p),
+            PlaneRole::B if b_plane.is_none() => b_plane = Some(p),
+            PlaneRole::Alpha if expect_alpha_plane && a_plane.is_none() => a_plane = Some(p),
+            _ => {
+                return Err(err_msg(
+                    ErrorKind::UnsupportedInput,
+                    "unexpected or duplicate plane role for Butteraugli linear RGB planar ingress",
+                ));
+            }
+        }
+    }
+
+    let (Some(rp), Some(gp), Some(bp)) = (r_plane, g_plane, b_plane) else {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar ingress requires Red, Green, and Blue planes",
+        ));
+    };
+    if expect_alpha_plane && a_plane.is_none() {
+        return Err(err_msg(
+            ErrorKind::UnsupportedInput,
+            "planar ingress with alpha mode requires an Alpha plane",
+        ));
+    }
+
+    if check_opaque {
+        let ap = a_plane.expect("alpha plane validated above");
+        for y in 0..h_u32 {
+            if y.is_multiple_of(64) {
+                check_stop(latch)?;
+            }
+            let row_bytes = ap.row(y);
+            for chunk in row_bytes.chunks_exact(4) {
+                let a = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !a.is_finite() {
+                    return Err(err_msg(
+                        ErrorKind::InvalidInput,
+                        "non-finite f32 alpha sample in planar linear RGBA input",
+                    ));
+                }
+                if a.to_bits() != 1.0_f32.to_bits() {
+                    return Err(err_msg(
+                        ErrorKind::UnsupportedInput,
+                        "translucent alpha pixel refused; composite onto an opaque matte first",
+                    ));
+                }
+            }
+        }
+    }
+
+    let rgb_planes = [rp, gp, bp];
+
+    // Fast zero-copy path for images >= 8x8 when all 3 planes are 4-byte aligned
+    // with 4-byte-multiple row strides.
+    if orig_w >= 8 && orig_h >= 8 {
+        let mut borrowed: [Option<imgref::ImgRef<'a, f32>>; 3] = [None, None, None];
+        let mut all_borrowed = true;
+        for (i, p) in rgb_planes.iter().enumerate() {
+            let sb = p.stride_bytes();
+            if sb % 4 != 0 {
+                all_borrowed = false;
+                break;
+            }
+            let stride_samples = sb / 4;
+            let active_samples = (orig_h - 1)
+                .checked_mul(stride_samples)
+                .and_then(|v| v.checked_add(orig_w))
+                .ok_or_else(|| err_msg(ErrorKind::Resource, "plane size overflow"))?;
+            let active_bytes = active_samples
+                .checked_mul(4)
+                .ok_or_else(|| err_msg(ErrorKind::Resource, "plane byte size overflow"))?;
+            let Some(byte_slice) = p.data().get(..active_bytes) else {
+                return Err(err_msg(
+                    ErrorKind::InvalidInput,
+                    "plane buffer shorter than declared dimensions and stride",
+                ));
+            };
+            if let Ok(samples) = bytemuck::try_cast_slice::<u8, f32>(byte_slice) {
+                borrowed[i] = Some(imgref::Img::new_stride(
+                    samples,
+                    orig_w,
+                    orig_h,
+                    stride_samples,
+                ));
+            } else {
+                all_borrowed = false;
+                break;
+            }
+        }
+        if all_borrowed {
+            let imgs = [
+                borrowed[0].unwrap(),
+                borrowed[1].unwrap(),
+                borrowed[2].unwrap(),
+            ];
+            for img in &imgs {
+                for (y, row) in img.rows().enumerate() {
+                    if y.is_multiple_of(64) {
+                        check_stop(latch)?;
+                    }
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err(err_msg(
+                            ErrorKind::InvalidInput,
+                            "non-finite f32 sample in planar linear RGB input",
+                        ));
+                    }
+                }
+            }
+            return Ok(LinearRgbPlanes {
+                orig_w,
+                orig_h,
+                data: LinearRgbPlanesData::Borrowed(imgs),
+            });
+        }
+    }
+
+    // Owned fallback for tiny (< 8x8, reflect-101 padded) or unaligned / non-4B-strided planes.
+    let pw = orig_w.max(8);
+    let ph = orig_h.max(8);
+    let plane_len = pw
+        .checked_mul(ph)
+        .ok_or_else(|| err_msg(ErrorKind::Resource, "padded plane size overflow"))?;
+    let mut owned = [
+        vec![0.0f32; plane_len],
+        vec![0.0f32; plane_len],
+        vec![0.0f32; plane_len],
+    ];
+    for (c, p) in rgb_planes.iter().enumerate() {
+        let dst = &mut owned[c];
+        for y in 0..orig_h {
+            if y.is_multiple_of(64) {
+                check_stop(latch)?;
+            }
+            let src_row = p.row(y as u32);
+            let dst_row = &mut dst[y * pw..(y + 1) * pw];
+            for (x, chunk) in src_row.chunks_exact(4).take(orig_w).enumerate() {
+                let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err(err_msg(
+                        ErrorKind::InvalidInput,
+                        "non-finite f32 sample in planar linear RGB input",
+                    ));
+                }
+                dst_row[x] = v;
+            }
+            for x in orig_w..pw {
+                dst_row[x] = dst_row[crate::reflect_index(x, orig_w)];
+            }
+        }
+        for y in orig_h..ph {
+            let sy = crate::reflect_index(y, orig_h);
+            dst.copy_within(sy * pw..(sy + 1) * pw, y * pw);
+        }
+    }
+
+    Ok(LinearRgbPlanes {
+        orig_w,
+        orig_h,
+        data: LinearRgbPlanesData::Owned {
+            planes: owned,
+            width: pw,
+            height: ph,
+        },
+    })
 }
 
 #[track_caller]
@@ -508,7 +1114,7 @@ fn classify_view(view: &PixelView<'_>) -> MetricResult<IngressKind> {
         transfer: transfer @ (Transfer::Srgb | Transfer::Linear),
         range: SignalRange::Full,
         alpha,
-        white: None,
+        diffuse_white: None,
     } = *fmt.color()
     else {
         return Err(err_msg(

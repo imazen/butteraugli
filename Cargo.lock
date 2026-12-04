@@ -195,6 +195,7 @@ dependencies = [
  "almost-enough",
  "approx",
  "archmage 0.9.31-beta.1",
+ "bytemuck",
  "chrono",
  "codec-corpus",
  "enough",
@@ -1670,7 +1671,7 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=2e5a1735f60dec2888ed07db29be936cdf9bf9db#2e5a1735f60dec2888ed07db29be936cdf9bf9db"
+source = "git+https://github.com/imazen/zenpixels?rev=f267794a2a261023d60038a6cadac9a00acd64bb#f267794a2a261023d60038a6cadac9a00acd64bb"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -1679,7 +1680,7 @@ dependencies = [
 [[package]]
 name = "zenpsy-api"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenpixels?rev=2e5a1735f60dec2888ed07db29be936cdf9bf9db#2e5a1735f60dec2888ed07db29be936cdf9bf9db"
+source = "git+https://github.com/imazen/zenpixels?rev=f267794a2a261023d60038a6cadac9a00acd64bb#f267794a2a261023d60038a6cadac9a00acd64bb"
 dependencies = [
  "how-far",
  "whereat",
