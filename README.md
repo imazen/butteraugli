@@ -464,6 +464,13 @@ functions, and read it by field/method.
 - **`linear-planes`**: the [`linear_planes`](https://docs.rs/butteraugli/latest/butteraugli/linear_planes/)
   module — a documented, supported API for callers that already hold planar
   linear-light `f32` planes. See [Planar linear-light input](#planar-linear-light-input).
+- **`zenpsy`**: optional `zenpsy-api` adapter with owned reference preparation,
+  pooled diagnostic lending, score-only defaults, and parent-cache regions.
+  Accepts BT.709 sRGB RGB8 or linear RGBF32 packed/planar input (minimum 8×8).
+- **`jxl-xyb`**: direct standardized JXL XYB ingress through
+  `jxl_xyb::JxlXyb` and `ButteraugliReference::{new_jxl_xyb, compare_jxl_xyb}`.
+  Uses the default JXL opsin matrix and explicit source intensity; supports
+  `Numerics::Fast`.
 - **`internals`**: expose the internal `blur` / `consts` / `image` / `malta` /
   `mask` / `opsin` / `psycho` modules for testing and benchmarking. **Unstable**
   — no compatibility promise, contents change with any internal refactor. If you
@@ -607,9 +614,18 @@ XYB. Key differences:
 - **Biases**: large additive biases (`~1.76, ~1.76, ~12.23`) vs jpegli's small
   bias (`~0.0038`).
 
-Always provide RGB input (sRGB u8 or linear f32); butteraugli handles the
-conversion internally. Pre-converted XYB cannot be used because the dynamic
-sensitivity adaptation requires raw linear RGB.
+Provide RGB input unless using the opt-in `jxl-xyb` bridge. That bridge
+reconstructs raw Butteraugli absorbances algebraically, then applies dynamic
+adaptation. It accepts standardized XYB, after undoing encoder-specific scaling.
+
+`ButteraugliReference::compare_region_linear_planes_with` scores a candidate
+against zero-copy slices of the parent's cached frequency/mask planes. It
+requires an in-bounds region at least 8×8 and, for a multiresolution parent,
+an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent
+region calls do not use the parent scratch pool. Region filtering uses local
+boundaries, so results differ from fresh reference-crop preparation and from
+cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
+
 
 ## References
 

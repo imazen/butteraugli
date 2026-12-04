@@ -224,6 +224,7 @@ dependencies = [
  "almost-enough",
  "approx",
  "archmage",
+ "bytemuck",
  "chrono",
  "codec-corpus",
  "enough",
@@ -235,6 +236,7 @@ dependencies = [
  "proptest",
  "rayon",
  "rgb",
+ "zenpsy-api",
 ]
 
 [[package]]
@@ -272,6 +274,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "byteorder-lite"
@@ -662,6 +678,15 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "how-far"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
+dependencies = [
+ "enough",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -1580,6 +1605,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "whereat"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab90f361db038ba3135da12c938c328fb43a012992101879e3d6ebccb4d7eba8"
+
+[[package]]
 name = "win32job"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,6 +1974,25 @@ dependencies = [
  "sysinfo",
  "terminal_size",
  "win32job",
+]
+
+[[package]]
+name = "zenpixels"
+version = "0.5.0"
+source = "git+https://github.com/imazen/zenpixels?rev=246b6db9a0221f6af575bf4f01b3b3403117bad7#246b6db9a0221f6af575bf4f01b3b3403117bad7"
+dependencies = [
+ "bytemuck",
+ "whereat",
+]
+
+[[package]]
+name = "zenpsy-api"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zenpixels?rev=246b6db9a0221f6af575bf4f01b3b3403117bad7#246b6db9a0221f6af575bf4f01b3b3403117bad7"
+dependencies = [
+ "how-far",
+ "whereat",
+ "zenpixels",
 ]
 
 [[package]]
