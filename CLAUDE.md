@@ -2,7 +2,34 @@
 
 Pure Rust port of libjxl's butteraugli perceptual image quality metric.
 
+## Parent-cache regions and optional ingress
+
+`compare_region_linear_planes_with` shares immutable cached UHF/HF/MF/LF and
+mask allocations at full and half resolution. Region origins must be even when
+the parent has a half scale; extents use ceiling division. Candidate filtering
+has local region boundaries, so fresh-crop and global-map-crop equivalence is
+not promised. Each caller supplies scratch; parent scratch is untouched.
+Region evaluation configures and trims that scratch to the current parent's
+explicit budget or automatic budget based on parent dimensions before lending
+it, including when the caller reuses scratch across parents or unwinds.
+`precompute_bytes` / `estimated_reference_bytes` count plane payloads, as before;
+the `zenpsy` adapter's `reference_memory` also estimates shared backing metadata,
+pool descriptors and wrapper storage, with candidate scratch reported unknown.
+
+`zenpsy` uses pinned unified `FrameView` ingress and implementer helpers. It
+accepts RGB8 sRGB and packed/planar linear RGBF32; rejects pending orientation,
+HDR metadata, unsupported interpretations and sub-8px geometry. Diagnostics are
+opt-in; both numerics lend the native pooled map, including on consumer errors.
+`jxl-xyb` supports default standardized JXL opsin and Fast numerics, with raw
+absorbance blur/downsampling. Algebraically commuting the transform and blur
+introduces rounding differences; SDR/HDR tests bound scores and every map cell.
+
 ## Known Bugs
+
+- **2026-12-04 region scratch budget (fixed):** region calls initially installed
+  an unconfigured caller pool, bypassing zero/tiny/automatic parent cache limits.
+  Configure and trim before the pool loan; native and adapter tests cover reuse
+  across parents and recovery after score-only/map consumer panics.
 
 - **2026-10-18 native ARM64 validation:** Exact numerical fingerprints and
   the pinned C++ oracle pass on mac/NEON and scalar permutations (7/7).

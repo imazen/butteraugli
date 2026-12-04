@@ -61,6 +61,22 @@ impl Default for BufferPool {
 }
 
 impl BufferPool {
+    #[cfg(test)]
+    pub(crate) fn contains_buffer(&self, ptr: *const f32) -> bool {
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|v| v.as_ptr() == ptr)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_count(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
     /// Creates a new empty buffer pool.
     #[must_use]
     pub fn new() -> Self {
@@ -269,6 +285,47 @@ impl Clone for BufferPool {
     }
 }
 
+// Reference-only shared storage makes crops O(1) without changing kernel row strides.
+#[derive(Debug, Clone)]
+enum PlaneStorage {
+    Owned(Vec<f32>),
+    Shared {
+        data: std::sync::Arc<Vec<f32>>,
+        offset: usize,
+        len: usize,
+    },
+}
+impl core::ops::Deref for PlaneStorage {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared { data, offset, len } => &data[*offset..*offset + *len],
+        }
+    }
+}
+impl core::ops::DerefMut for PlaneStorage {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        // Frozen reference planes never enter mutable kernels. Preserve ordinary
+        // ImageF clone/mutation semantics if an internal caller does mutate one.
+        if matches!(self, Self::Shared { .. }) {
+            *self = Self::Owned(self.to_vec());
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared { .. } => unreachable!(),
+        }
+    }
+}
+impl PlaneStorage {
+    fn into_vec(self) -> Vec<f32> {
+        match self {
+            Self::Owned(v) => v,
+            shared @ Self::Shared { .. } => shared.to_vec(),
+        }
+    }
+}
+
 /// Single-channel floating point image.
 ///
 /// This is the primary image type used throughout butteraugli for
@@ -276,20 +333,49 @@ impl Clone for BufferPool {
 /// optional row padding for alignment.
 #[derive(Debug, Clone)]
 pub struct ImageF {
-    data: Vec<f32>,
+    data: PlaneStorage,
     width: usize,
     height: usize,
     stride: usize, // pixels per row (may be > width for alignment)
 }
 
 impl ImageF {
+    pub(crate) fn freeze(&mut self) {
+        if let PlaneStorage::Owned(v) = &mut self.data {
+            let data = std::sync::Arc::new(core::mem::take(v));
+            let len = data.len();
+            self.data = PlaneStorage::Shared {
+                data,
+                offset: 0,
+                len,
+            };
+        }
+    }
+
+    pub(crate) fn cached_region(&self, x: usize, y: usize, width: usize, height: usize) -> Self {
+        assert!(width > 0 && height > 0 && x + width <= self.width && y + height <= self.height);
+        let PlaneStorage::Shared { data, offset, .. } = &self.data else {
+            panic!("reference planes must be frozen before slicing");
+        };
+        Self {
+            data: PlaneStorage::Shared {
+                data: data.clone(),
+                offset: offset + y * self.stride + x,
+                len: (height - 1) * self.stride + width,
+            },
+            width,
+            height,
+            stride: self.stride,
+        }
+    }
+
     /// Creates a new image filled with zeros.
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
         // Align stride to 16 floats (64 bytes) for SIMD
         let stride = (width + 15) & !15;
         Self {
-            data: vec![0.0; stride * height],
+            data: PlaneStorage::Owned(vec![0.0; stride * height]),
             width,
             height,
             stride,
@@ -320,7 +406,7 @@ impl ImageF {
         #[cfg(not(feature = "unsafe-performance"))]
         let data = vec![0.0; needed];
         Self {
-            data,
+            data: PlaneStorage::Owned(data),
             width,
             height,
             stride,
@@ -336,7 +422,7 @@ impl ImageF {
         assert_eq!(data.len(), width * height);
         // For imported data, don't add padding
         Self {
-            data,
+            data: PlaneStorage::Owned(data),
             width,
             height,
             stride: width,
@@ -349,7 +435,7 @@ impl ImageF {
         assert!(stride >= width);
         assert_eq!(data.len(), stride * height);
         Self {
-            data,
+            data: PlaneStorage::Owned(data),
             width,
             height,
             stride,
@@ -361,7 +447,7 @@ impl ImageF {
     pub fn filled(width: usize, height: usize, value: f32) -> Self {
         let stride = (width + 15) & !15;
         Self {
-            data: vec![value; stride * height],
+            data: PlaneStorage::Owned(vec![value; stride * height]),
             width,
             height,
             stride,
@@ -484,7 +570,7 @@ impl ImageF {
         let data = pool.take(needed);
 
         Self {
-            data,
+            data: PlaneStorage::Owned(data),
             width,
             height,
             stride,
@@ -507,7 +593,9 @@ impl ImageF {
     /// If the pool is full (32 buffers), the buffer is dropped normally.
     /// Forgetting to call this is not a bug — the buffer is freed as usual.
     pub fn recycle(self, pool: &BufferPool) {
-        pool.put(self.data);
+        if let PlaneStorage::Owned(data) = self.data {
+            pool.put(data);
+        }
     }
 
     /// Checks if two images have the same dimensions.
@@ -539,7 +627,7 @@ impl ImageF {
     #[must_use]
     pub(crate) fn into_imgvec(self) -> ImgVec<f32> {
         if self.stride == self.width {
-            ImgVec::new(self.data, self.width, self.height)
+            ImgVec::new(self.data.into_vec(), self.width, self.height)
         } else {
             // Copy to remove padding
             let mut out = Vec::with_capacity(self.width * self.height);
@@ -704,6 +792,89 @@ impl Index<usize> for Image3F {
 impl IndexMut<usize> for Image3F {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.planes[index]
+    }
+}
+
+/// RAII guard that automatically recycles a pooled [`ImageF`] on drop unless
+/// ownership is explicitly transferred with [`Self::into_inner`].
+pub(crate) struct PooledImageF<'a> {
+    img: Option<ImageF>,
+    pool: &'a BufferPool,
+}
+
+impl<'a> PooledImageF<'a> {
+    pub(crate) fn from_pool_dirty(width: usize, height: usize, pool: &'a BufferPool) -> Self {
+        Self::wrap(ImageF::from_pool_dirty(width, height, pool), pool)
+    }
+
+    pub(crate) fn wrap(img: ImageF, pool: &'a BufferPool) -> Self {
+        Self {
+            img: Some(img),
+            pool,
+        }
+    }
+
+    pub(crate) fn into_inner(mut self) -> ImageF {
+        self.img.take().expect("PooledImageF still holds image")
+    }
+}
+
+impl core::ops::Deref for PooledImageF<'_> {
+    type Target = ImageF;
+
+    fn deref(&self) -> &ImageF {
+        self.img.as_ref().expect("PooledImageF still holds image")
+    }
+}
+
+impl core::ops::DerefMut for PooledImageF<'_> {
+    fn deref_mut(&mut self) -> &mut ImageF {
+        self.img.as_mut().expect("PooledImageF still holds image")
+    }
+}
+
+impl Drop for PooledImageF<'_> {
+    fn drop(&mut self) {
+        if let Some(img) = self.img.take() {
+            img.recycle(self.pool);
+        }
+    }
+}
+
+/// RAII guard that automatically recycles a pooled [`Image3F`] on drop.
+pub(crate) struct PooledImage3F<'a> {
+    img: Option<Image3F>,
+    pool: &'a BufferPool,
+}
+
+impl<'a> PooledImage3F<'a> {
+    pub(crate) fn from_pool_dirty(width: usize, height: usize, pool: &'a BufferPool) -> Self {
+        Self {
+            img: Some(Image3F::from_pool_dirty(width, height, pool)),
+            pool,
+        }
+    }
+}
+
+impl core::ops::Deref for PooledImage3F<'_> {
+    type Target = Image3F;
+
+    fn deref(&self) -> &Image3F {
+        self.img.as_ref().expect("PooledImage3F still holds image")
+    }
+}
+
+impl core::ops::DerefMut for PooledImage3F<'_> {
+    fn deref_mut(&mut self) -> &mut Image3F {
+        self.img.as_mut().expect("PooledImage3F still holds image")
+    }
+}
+
+impl Drop for PooledImage3F<'_> {
+    fn drop(&mut self) {
+        if let Some(img) = self.img.take() {
+            img.recycle(self.pool);
+        }
     }
 }
 

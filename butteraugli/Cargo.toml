@@ -41,6 +41,10 @@ default = ["rayon", "avx512"]
 # when enabled. Scores are bit-identical to the equivalent default-API calls
 # (tests/linear_planes_parity.rs).
 linear-planes = []
+# Optional standardized JXL XYB ingress.
+jxl-xyb = []
+# Optional zenpsy-api 0.5 adapter.
+zenpsy = ["dep:zenpsy-api", "dep:bytemuck"]
 # Expose internal modules (blur/consts/image/malta/mask/opsin/psycho) for
 # testing/benchmarking. UNSTABLE — no compatibility promise, contents change
 # with any internal refactor. Prefer `linear-planes`, which covers the planar
@@ -79,6 +83,8 @@ corpus-tests = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpp-parity", "avx512", "rayon", "iir-blur"))'] }
 
 [dependencies]
+bytemuck = { version = "1.25.0", optional = true }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
 imgref.workspace = true
