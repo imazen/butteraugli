@@ -450,7 +450,26 @@ pub(crate) fn prepare(
     pool: &BufferPool,
     stop: &dyn Stop,
 ) -> Result<PsychoImage, enough::StopReason> {
-    let mut image = Image3F::from_pool_dirty(w, h, pool);
+    prepare_with_pulse(
+        input,
+        w,
+        h,
+        params,
+        pool,
+        &how_far::StopOnly::borrowed(stop),
+    )
+}
+
+pub(crate) fn prepare_with_pulse(
+    input: Input<'_>,
+    w: usize,
+    h: usize,
+    params: &ButteraugliParams,
+    pool: &BufferPool,
+    pulse: &dyn how_far::Pulse,
+) -> Result<PsychoImage, enough::StopReason> {
+    let mut pace = how_far::Paced::new(pulse, 24);
+    let mut image = crate::image::PooledImage3F::from_pool_dirty(w, h, pool);
     match input {
         Input::Interleaved(rgb) => {
             for y in 0..h {
@@ -459,6 +478,7 @@ pub(crate) fn prepare(
                         image.plane_mut(c).row_mut(y)[x] = rgb[(y * w + x) * 3 + c];
                     }
                 }
+                pace.step(3)?;
             }
         }
         Input::Planar(planes, stride) => {
@@ -468,6 +488,7 @@ pub(crate) fn prepare(
                         .plane_mut(c)
                         .row_mut(y)
                         .copy_from_slice(&plane[y * stride..y * stride + w]);
+                    pace.step(1)?;
                 }
             }
         }
@@ -478,11 +499,13 @@ pub(crate) fn prepare(
                         .plane_mut(c)
                         .row_mut(y)
                         .copy_from_slice(&plane.buf()[y * plane.stride()..y * plane.stride() + w]);
+                    pace.step(1)?;
                 }
             }
         }
     }
-    prepare_image(image, params, pool, stop)
+    pace.finish()?;
+    prepare_image(image.into_inner(), params, pool, pulse)
 }
 
 fn prepare_image(
@@ -1032,122 +1055,159 @@ pub(crate) fn compare_reference_with<T>(
     stop: &dyn Stop,
     consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
 ) -> Result<T, ButteraugliError> {
+    compare_reference_with_pulse(
+        reference,
+        reference_mask,
+        half,
+        input,
+        params,
+        pool,
+        want_diffmap,
+        &how_far::StopOnly::borrowed(stop),
+        consume,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_reference_with_pulse<T>(
+    reference: &PsychoImage,
+    reference_mask: &crate::mask::PrecomputedMask,
+    half: Option<(&PsychoImage, &crate::mask::PrecomputedMask)>,
+    input: Input<'_>,
+    params: &ButteraugliParams,
+    pool: &BufferPool,
+    want_diffmap: bool,
+    pulse: &dyn how_far::Pulse,
+    consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+) -> Result<T, ButteraugliError> {
     let w = reference.width();
     let h = reference.height();
-    let candidate =
-        prepare(input, w, h, params, pool, stop).map_err(ButteraugliError::Cancelled)?;
+    let parts = crate::progress::specs(h);
+    let mut stages =
+        crate::progress::Sequential::new(pulse, &parts[..if half.is_some() { 2 } else { 1 }]);
+    let result = (|| {
+        let stop: &dyn Stop = pulse;
+        let candidate = stages
+            .run(|leaf| prepare_with_pulse(input, w, h, params, pool, leaf))
+            .map_err(ButteraugliError::Cancelled)?;
 
-    if !want_diffmap {
-        let sub_diffmap = if let Some((half, mask)) = half {
-            let sub_in = match input.subsample_stop(w, h, stop) {
-                Ok(v) => v,
-                Err(e) => {
-                    candidate.recycle(pool);
-                    return Err(ButteraugliError::Cancelled(e));
+        if !want_diffmap {
+            let sub_diffmap = if let Some((half, mask)) = half {
+                let sub_in = match input.subsample_stop(w, h, stop) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        candidate.recycle(pool);
+                        return Err(ButteraugliError::Cancelled(e));
+                    }
+                };
+                let sub_cand = match stages.run(|leaf| {
+                    prepare_with_pulse(
+                        Input::Interleaved(&sub_in),
+                        w.div_ceil(2),
+                        h.div_ceil(2),
+                        params,
+                        pool,
+                        leaf,
+                    )
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        candidate.recycle(pool);
+                        return Err(ButteraugliError::Cancelled(e));
+                    }
+                };
+                let sub_dm = compare_psycho(half, &sub_cand, Some(mask), params, pool, stop);
+                sub_cand.recycle(pool);
+                match sub_dm {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        candidate.recycle(pool);
+                        return Err(ButteraugliError::Cancelled(e));
+                    }
                 }
+            } else {
+                None
             };
-            let sub_cand = match prepare(
-                Input::Interleaved(&sub_in),
-                w.div_ceil(2),
-                h.div_ceil(2),
+            let reduced = compare_psycho_score_only(
+                reference,
+                &candidate,
+                Some(reference_mask),
+                sub_diffmap.as_ref(),
                 params,
                 pool,
                 stop,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    candidate.recycle(pool);
-                    return Err(ButteraugliError::Cancelled(e));
-                }
-            };
-            let sub_dm = compare_psycho(half, &sub_cand, Some(mask), params, pool, stop);
-            sub_cand.recycle(pool);
-            match sub_dm {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    candidate.recycle(pool);
-                    return Err(ButteraugliError::Cancelled(e));
-                }
+            );
+            candidate.recycle(pool);
+            if let Some(sub) = sub_diffmap {
+                sub.recycle(pool);
             }
-        } else {
-            None
-        };
-        let reduced = compare_psycho_score_only(
+            let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
+            if !score.is_finite() || !pnorm_3.is_finite() {
+                return Err(ButteraugliError::NonFiniteResult);
+            }
+            stop.check().map_err(ButteraugliError::Cancelled)?;
+            return Ok(consume(score, pnorm_3, None));
+        }
+
+        let dm_res = compare_psycho(
             reference,
             &candidate,
             Some(reference_mask),
-            sub_diffmap.as_ref(),
             params,
             pool,
             stop,
         );
         candidate.recycle(pool);
-        if let Some(sub) = sub_diffmap {
+        let mut dm = dm_res.map_err(ButteraugliError::Cancelled)?;
+        if let Some((half, mask)) = half {
+            let sub_in = match input.subsample_stop(w, h, stop) {
+                Ok(v) => v,
+                Err(e) => {
+                    dm.recycle(pool);
+                    return Err(ButteraugliError::Cancelled(e));
+                }
+            };
+            let sub_cand = match stages.run(|leaf| {
+                prepare_with_pulse(
+                    Input::Interleaved(&sub_in),
+                    w.div_ceil(2),
+                    h.div_ceil(2),
+                    params,
+                    pool,
+                    leaf,
+                )
+            }) {
+                Ok(v) => v,
+                Err(e) => {
+                    dm.recycle(pool);
+                    return Err(ButteraugliError::Cancelled(e));
+                }
+            };
+            let sub_res = compare_psycho(half, &sub_cand, Some(mask), params, pool, stop);
+            sub_cand.recycle(pool);
+            let sub = match sub_res {
+                Ok(v) => v,
+                Err(e) => {
+                    dm.recycle(pool);
+                    return Err(ButteraugliError::Cancelled(e));
+                }
+            };
+            merge(&sub, &mut dm);
             sub.recycle(pool);
         }
-        let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
+        let (score, pnorm_3) = crate::diff::compute_score_from_diffmap(&dm);
+        let dm = crate::image::PooledImageF::wrap(dm, pool);
         if !score.is_finite() || !pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         stop.check().map_err(ButteraugliError::Cancelled)?;
-        return Ok(consume(score, pnorm_3, None));
-    }
-
-    let dm_res = compare_psycho(
-        reference,
-        &candidate,
-        Some(reference_mask),
-        params,
-        pool,
-        stop,
-    );
-    candidate.recycle(pool);
-    let mut dm = dm_res.map_err(ButteraugliError::Cancelled)?;
-    if let Some((half, mask)) = half {
-        let sub_in = match input.subsample_stop(w, h, stop) {
-            Ok(v) => v,
-            Err(e) => {
-                dm.recycle(pool);
-                return Err(ButteraugliError::Cancelled(e));
-            }
-        };
-        let sub_cand = match prepare(
-            Input::Interleaved(&sub_in),
-            w.div_ceil(2),
-            h.div_ceil(2),
-            params,
-            pool,
-            stop,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                dm.recycle(pool);
-                return Err(ButteraugliError::Cancelled(e));
-            }
-        };
-        let sub_res = compare_psycho(half, &sub_cand, Some(mask), params, pool, stop);
-        sub_cand.recycle(pool);
-        let sub = match sub_res {
-            Ok(v) => v,
-            Err(e) => {
-                dm.recycle(pool);
-                return Err(ButteraugliError::Cancelled(e));
-            }
-        };
-        merge(&sub, &mut dm);
-        sub.recycle(pool);
-    }
-    let (score, pnorm_3) = crate::diff::compute_score_from_diffmap(&dm);
-    let dm = crate::image::PooledImageF::wrap(dm, pool);
-    if !score.is_finite() || !pnorm_3.is_finite() {
-        return Err(ButteraugliError::NonFiniteResult);
-    }
-    stop.check().map_err(ButteraugliError::Cancelled)?;
-    Ok(consume(
-        score,
-        pnorm_3,
-        Some(imgref::Img::new_stride(dm.data(), w, h, dm.stride())),
-    ))
+        Ok(consume(
+            score,
+            pnorm_3,
+            Some(imgref::Img::new_stride(dm.data(), w, h, dm.stride())),
+        ))
+    })();
+    how_far::Complete::complete(stages, result)
 }
 
 pub(crate) fn srgb_imgref(img: imgref::ImgRef<rgb::RGB8>, numerics: crate::Numerics) -> Vec<f32> {

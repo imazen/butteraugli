@@ -173,6 +173,7 @@ pub mod opsin;
 pub(crate) mod opsin;
 
 pub mod precompute;
+mod progress;
 pub use precompute::{ButteraugliReference, ButteraugliScratch};
 
 #[cfg(feature = "zenpsy")]
@@ -388,6 +389,15 @@ impl std::fmt::Display for ButteraugliError {
                     "score computation produced NaN or infinity (check input pixels)"
                 )
             }
+        }
+    }
+}
+
+impl how_far::AsStopReason for ButteraugliError {
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Cancelled(reason) => Some(*reason),
+            _ => None,
         }
     }
 }

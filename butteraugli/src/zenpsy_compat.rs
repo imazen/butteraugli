@@ -45,6 +45,9 @@ fn error(kind: ErrorKind) -> whereat::At<MetricError> {
 }
 #[track_caller]
 fn native_error(e: ButteraugliError, opts: EvalOpts<'_>) -> whereat::At<MetricError> {
+    if let ButteraugliError::Cancelled(reason) = e {
+        return whereat::at(MetricError::stopped(reason).with_metric("butteraugli"));
+    }
     if let Err(e) = opts.checkpoint() {
         return helpers::context(e, "butteraugli");
     }
@@ -69,32 +72,6 @@ fn controls(opts: EvalOpts<'_>) -> MetricResult<()> {
         return Err(error(ErrorKind::UnsupportedRequest));
     }
     Ok(())
-}
-// Preserve the API's cancellation reason across parallel native checks, even for
-// a one-shot pulse. Preserve the API's original error and location trace.
-struct NativeStop<'a> {
-    opts: EvalOpts<'a>,
-    reason: std::sync::OnceLock<whereat::At<MetricError>>,
-}
-impl enough::Stop for NativeStop<'_> {
-    fn check(&self) -> Result<(), enough::StopReason> {
-        if self.reason.get().is_some() {
-            return Err(enough::StopReason::Cancelled);
-        }
-        if let Err(e) = self.opts.checkpoint() {
-            let _ = self.reason.set(e);
-            return Err(enough::StopReason::Cancelled);
-        }
-        Ok(())
-    }
-}
-impl NativeStop<'_> {
-    fn map(mut self, e: ButteraugliError) -> whereat::At<MetricError> {
-        if let Some(e) = self.reason.take() {
-            return helpers::context(e, "butteraugli");
-        }
-        native_error(e, self.opts)
-    }
 }
 enum Input<'a> {
     Borrowed([ImgRef<'a, f32>; 3]),
@@ -262,7 +239,22 @@ impl Metric for ButteraugliMetric {
         c: &FrameView<'_>,
         o: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        self.warm_reference(r, o)?.evaluate(c, o)
+        let mut stages = crate::progress::Sequential::new(
+            o.pulse(),
+            &[
+                how_far::PhaseSpec::new("prepare", 1, how_far::Total::Unknown),
+                how_far::PhaseSpec::new("score", 1, how_far::Total::Unknown),
+            ],
+        );
+        let result = (|| {
+            let mut prepared = stages.run_classified(zenpsy_api::is_stopped, |leaf| {
+                self.warm_reference(r, o.with_pulse(leaf))
+            })?;
+            stages.run_classified(zenpsy_api::is_stopped, |leaf| {
+                prepared.evaluate(c, o.with_pulse(leaf))
+            })
+        })();
+        how_far::Complete::complete_classified(stages, result, zenpsy_api::is_stopped)
     }
 }
 impl PrepareReference for ButteraugliMetric {
@@ -293,16 +285,12 @@ impl PrepareReference for ButteraugliMetric {
     }
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         let input = input(r, o, &self.params)?;
-        let stop = NativeStop {
-            opts: o,
-            reason: std::sync::OnceLock::new(),
-        };
-        let mut reference = ButteraugliReference::new_linear_planes_with_stop(
+        let mut reference = ButteraugliReference::new_linear_planes_with_pulse(
             input.planes(),
             self.params.clone(),
-            &stop,
+            o.pulse(),
         )
-        .map_err(|e| stop.map(e))?;
+        .map_err(|e| native_error(e, o))?;
         reference.shrink_to_fit();
         Ok(PreparedButteraugli { reference })
     }
@@ -334,15 +322,14 @@ impl WarmReference for PreparedButteraugli {
             return Err(error(ErrorKind::DimensionMismatch));
         }
         let input = input(c, o, self.reference.params())?;
-        let stop = NativeStop {
-            opts: o,
-            reason: std::sync::OnceLock::new(),
-        };
         self.reference
-            .compare_linear_planes_with_mode(input.planes(), o.diagnostics(), &stop, |s, p, m| {
-                lend(s, p, m, f)
-            })
-            .map_err(|e| stop.map(e))?
+            .compare_linear_planes_with_mode(
+                input.planes(),
+                o.diagnostics(),
+                o.pulse(),
+                |s, p, m| lend(s, p, m, f),
+            )
+            .map_err(|e| native_error(e, o))?
     }
 }
 impl PrepareRegion for PreparedButteraugli {
@@ -357,15 +344,20 @@ impl PrepareRegion for PreparedButteraugli {
         {
             return Err(error(ErrorKind::Resource));
         }
+        if r.width < 8 || r.height < 8 {
+            return Err(error(ErrorKind::TooSmall));
+        }
         let rect = (
             r.x as usize,
             r.y as usize,
             r.width as usize,
             r.height as usize,
         );
-        self.reference
-            .validate_region(rect)
-            .map_err(|e| native_error(e, o))?;
+        self.reference.validate_region(rect).map_err(|e| {
+            whereat::at(
+                MetricError::from_detail(ErrorKind::InvalidInput, e).with_metric("butteraugli"),
+            )
+        })?;
         Ok(ButteraugliRegion {
             parent: &self.reference,
             rect,
@@ -395,20 +387,16 @@ impl WarmReference for ButteraugliRegion<'_> {
             return Err(error(ErrorKind::DimensionMismatch));
         }
         let input = input(c, o, self.parent.params())?;
-        let stop = NativeStop {
-            opts: o,
-            reason: std::sync::OnceLock::new(),
-        };
         self.parent
-            .compare_region_linear_planes_with_mode(
+            .compare_region_with_mode(
                 self.rect,
                 input.planes(),
                 &mut self.scratch,
                 o.diagnostics(),
-                &stop,
+                o.pulse(),
                 |s, p, m| lend(s, p, m, f),
             )
-            .map_err(|e| stop.map(e))?
+            .map_err(|e| native_error(e, o))?
     }
 }
 
