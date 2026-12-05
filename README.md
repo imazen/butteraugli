@@ -56,6 +56,17 @@ root, so you don't need to add `imgref` or `rgb` to your own `Cargo.toml`. If
 your decoder hands you a flat `Vec<u8>`, see
 [From a flat `Vec<u8>`](#from-a-flat-vecu8-of-rgb-bytes) below.
 
+## Progress and cancellation
+
+`ButteraugliReference::new_linear_planes_with_pulse`,
+`compare_linear_planes_with_pulse`, and
+`compare_region_linear_planes_with_pulse` accept `&dyn how_far::Pulse`.
+Each active full/half scale reports exact counts of ingested channel rows;
+these units describe input preparation rather than total kernel cost. Pass
+`how_far::NoPulse` when no progress or cancellation is needed. Existing
+stop-based entry points remain available, and the optional `zenpsy` adapter
+forwards each operation's pulse directly.
+
 ## Numerical mode
 
 `Numerics::Fast` is the default. For comparisons against libjxl v0.12,

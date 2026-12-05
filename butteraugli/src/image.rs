@@ -848,6 +848,10 @@ pub(crate) struct PooledImage3F<'a> {
 }
 
 impl<'a> PooledImage3F<'a> {
+    pub(crate) fn into_inner(mut self) -> Image3F {
+        self.img.take().expect("PooledImage3F still holds image")
+    }
+
     pub(crate) fn from_pool_dirty(width: usize, height: usize, pool: &'a BufferPool) -> Self {
         Self {
             img: Some(Image3F::from_pool_dirty(width, height, pool)),

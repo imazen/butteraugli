@@ -2,6 +2,23 @@
 
 Pure Rust port of libjxl's butteraugli perceptual image quality metric.
 
+## Pulse progress
+
+Planar reference preparation and full/region comparison accept additive
+`*_with_pulse` entry points. Planar lending/region stop entry points retain
+signatures and use borrowing `how_far::StopOnly` views; other stop APIs remain
+compatible. Progress units count actual input
+channel-row copies at the active full/half scales, not total kernel cost.
+Only leaf scale handles advance; split parents check cancellation without
+reporting units. `Paced::finish` flushes final batches and checks cancellation.
+`NoPulse` has no live hot-loop reporter. Sequential Exact and adapter phases
+also bypass phase planning whenever reporting is disabled, forwarding the
+original pulse so borrowed stop policies remain active. Fast keeps parallel scale execution;
+Exact retains sequential scale preparation. The adapter forwards `opts.pulse()`
+directly and the shared testkit sweeps every discovered checkpoint for both
+Cancelled and TimedOut with progress required. Subminimum regions report
+TooSmall; other native-invalid region requests report InvalidInput.
+
 ## Parent-cache regions and optional ingress
 
 `compare_region_linear_planes_with` shares immutable cached UHF/HF/MF/LF and
@@ -25,6 +42,18 @@ absorbance blur/downsampling. Algebraically commuting the transform and blur
 introduces rounding differences; SDR/HDR tests bound scores and every map cell.
 
 ## Known Bugs
+
+- **2026-12-05 disabled reporting phase planning (fixed):** Exact preparation,
+  Exact comparison and adapter cold scoring previously allocated Stages plans
+  for NoPulse/StopOnly. The sequential reporting helper now bypasses planning
+  when `may_report()` is false; no-planning and borrowed-stop tests cover the
+  native core/adapter hooks, while diagnostic sweeps cover enabled reporting.
+
+- **2026-12-05 conformance/lint fixes:** shared region contracts exposed
+  subminimum/alignment requests reported as InvalidConfig; the adapter now
+  returns TooSmall/InvalidInput. Strict no-default linting also exposed an
+  unused AVX-512 Malta loader; the helper and V4 callers now share the feature
+  gate. Shared testkit checks and the three lint configurations cover both.
 
 - **2026-12-04 region scratch budget (fixed):** region calls initially installed
   an unconfigured caller pool, bypassing zero/tiny/automatic parent cache limits.

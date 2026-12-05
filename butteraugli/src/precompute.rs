@@ -34,10 +34,7 @@ use enough::Stop;
 use crate::diff::maybe_join;
 use crate::image::{BufferPool, Image3F, ImageF};
 use crate::mask::PrecomputedMask;
-use crate::opsin::{
-    linear_planar_to_xyb_butteraugli_stop, linear_planes_to_xyb_butteraugli_stop,
-    linear_rgb_to_xyb_butteraugli_stop,
-};
+use crate::opsin::{linear_planar_to_xyb_butteraugli_stop, linear_rgb_to_xyb_butteraugli_stop};
 use crate::psycho::{PsychoImage, separate_frequencies_owned};
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliResult, check_finite_f32};
 
@@ -465,51 +462,82 @@ impl ButteraugliReference {
         source: Option<ReferenceSource>,
         stop: &dyn Stop,
     ) -> Result<Self, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
-        let mut pool = BufferPool::new();
-        let scale = |input, width, height| -> Result<ScaleData, ButteraugliError> {
-            let psycho = crate::exact::prepare(input, width, height, &params, &pool, stop)
-                .map_err(ButteraugliError::Cancelled)?;
-            let mask = crate::mask::precompute_reference_mask_stop_numerics::<true>(
-                &psycho.hf,
-                &psycho.uhf,
-                &pool,
-                stop,
-            )
-            .map_err(ButteraugliError::Cancelled)?;
-            Ok(ScaleData::new(psycho, mask))
-        };
-        let full = scale(input, width, height)?;
-        let half = if !params.single_resolution()
-            && width >= MIN_SIZE_FOR_SUBSAMPLE
-            && height >= MIN_SIZE_FOR_SUBSAMPLE
-        {
-            stop.check().map_err(ButteraugliError::Cancelled)?;
-            let sub = input
-                .subsample_stop(width, height, stop)
-                .map_err(ButteraugliError::Cancelled)?;
-            Some(scale(
-                crate::exact::Input::Interleaved(&sub),
-                width.div_ceil(2),
-                height.div_ceil(2),
-            )?)
-        } else {
-            None
-        };
-        let cache_bytes = params
-            .scratch_cache_bytes()
-            .or_else(|| crate::image::automatic_scratch_cache_bytes(width, height))
-            .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
-        pool.configure(Some(cache_bytes));
-        Ok(Self {
-            full,
-            half,
+        Self::new_exact_with_pulse(
+            input,
             width,
             height,
             params,
-            pool,
             source,
-        })
+            &how_far::StopOnly::borrowed(stop),
+        )
+    }
+
+    fn new_exact_with_pulse(
+        input: crate::exact::Input<'_>,
+        width: usize,
+        height: usize,
+        params: ButteraugliParams,
+        source: Option<ReferenceSource>,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Self, ButteraugliError> {
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
+        let has_half = !params.single_resolution()
+            && width >= MIN_SIZE_FOR_SUBSAMPLE
+            && height >= MIN_SIZE_FOR_SUBSAMPLE;
+        let parts = crate::progress::specs(height);
+        let mut stages =
+            crate::progress::Sequential::new(pulse, &parts[..if has_half { 2 } else { 1 }]);
+        let result = (|| {
+            let mut pool = BufferPool::new();
+            let scale = |input: crate::exact::Input<'_>,
+                         width,
+                         height,
+                         leaf: &dyn how_far::Pulse|
+             -> Result<ScaleData, ButteraugliError> {
+                let psycho =
+                    crate::exact::prepare_with_pulse(input, width, height, &params, &pool, leaf)
+                        .map_err(ButteraugliError::Cancelled)?;
+                let mask = crate::mask::precompute_reference_mask_stop_numerics::<true>(
+                    &psycho.hf,
+                    &psycho.uhf,
+                    &pool,
+                    leaf,
+                )
+                .map_err(ButteraugliError::Cancelled)?;
+                Ok(ScaleData::new(psycho, mask))
+            };
+            let full = stages.run(|leaf| scale(input, width, height, leaf))?;
+            let half = if has_half {
+                Some(stages.run(|leaf| {
+                    let sub = input
+                        .subsample_stop(width, height, leaf)
+                        .map_err(ButteraugliError::Cancelled)?;
+                    scale(
+                        crate::exact::Input::Interleaved(&sub),
+                        width.div_ceil(2),
+                        height.div_ceil(2),
+                        leaf,
+                    )
+                })?)
+            } else {
+                None
+            };
+            let cache_bytes = params
+                .scratch_cache_bytes()
+                .or_else(|| crate::image::automatic_scratch_cache_bytes(width, height))
+                .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
+            pool.configure(Some(cache_bytes));
+            Ok(Self {
+                full,
+                half,
+                width,
+                height,
+                params,
+                pool,
+                source,
+            })
+        })();
+        how_far::Complete::complete(stages, result)
     }
 
     /// Creates a new reference from planar linear RGB data.
@@ -584,11 +612,24 @@ impl ButteraugliReference {
         params: ButteraugliParams,
         stop: &dyn Stop,
     ) -> Result<Self, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        Self::new_linear_planes_with_pulse(planes, params, &how_far::StopOnly::borrowed(stop))
+    }
+
+    /// Prepare independently strided reference planes with scale/row progress.
+    /// Reported units are ingested channel rows at each active scale.
+    ///
+    /// # Errors
+    /// Refuses invalid inputs/parameters, cancellation and nonfinite data.
+    pub fn new_linear_planes_with_pulse(
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        params: ButteraugliParams,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Self, ButteraugliError> {
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
         params.validate()?;
         let (width, height) = (planes[0].width(), planes[0].height());
         validate_linear_planes(planes, width, height)?;
-        Self::from_validated_linear_planes_with_stop(planes, params, stop)
+        Self::from_validated_linear_planes_with_pulse(planes, params, pulse)
     }
 
     fn from_validated_linear_planes(
@@ -603,16 +644,28 @@ impl ButteraugliReference {
         params: ButteraugliParams,
         stop: &dyn Stop,
     ) -> Result<Self, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        Self::from_validated_linear_planes_with_pulse(
+            planes,
+            params,
+            &how_far::StopOnly::borrowed(stop),
+        )
+    }
+
+    fn from_validated_linear_planes_with_pulse(
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        params: ButteraugliParams,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Self, ButteraugliError> {
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
         let (width, height) = (planes[0].width(), planes[0].height());
         if params.numerics() == crate::Numerics::LibjxlExact {
-            return Self::new_exact(
+            return Self::new_exact_with_pulse(
                 crate::exact::Input::Planes(planes),
                 width,
                 height,
                 params,
                 None,
-                stop,
+                pulse,
             );
         }
 
@@ -620,20 +673,23 @@ impl ButteraugliReference {
             && width >= MIN_SIZE_FOR_SUBSAMPLE
             && height >= MIN_SIZE_FOR_SUBSAMPLE;
         let intensity_target = params.intensity_target();
-        let stop_opt = stop.may_stop().then_some(stop);
 
         // Run full-res and half-res in parallel (each with its own BufferPool).
         // The full-res pool is returned and reused for compare calls, so the
         // first compare_linear_planar call reuses pre-warmed buffers instead
         // of allocating + zeroing fresh memory.
-        let (rfull, rhalf) = maybe_join(
-            || -> Result<(ScaleData, BufferPool), enough::StopReason> {
+        let (rfull, rhalf) = crate::progress::join_scales(
+            pulse,
+            height,
+            need_half,
+            |scale| -> Result<(ScaleData, BufferPool), enough::StopReason> {
+                let stop_opt = scale.may_stop().then_some(scale as &dyn Stop);
                 let pool = BufferPool::new();
-                let xyb = linear_planes_to_xyb_butteraugli_stop(
+                let xyb = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
                     planes,
                     intensity_target,
                     &pool,
-                    &stop_opt,
+                    scale,
                 )?;
                 let psycho = separate_frequencies_owned(xyb, &pool, &stop_opt)?;
                 let mask = crate::mask::precompute_reference_mask_stop(
@@ -644,22 +700,18 @@ impl ButteraugliReference {
                 )?;
                 Ok((ScaleData::new(psycho, mask), pool))
             },
-            || -> Result<Option<ScaleData>, enough::StopReason> {
+            |scale| -> Result<Option<ScaleData>, enough::StopReason> {
+                let stop_opt = scale.may_stop().then_some(scale as &dyn Stop);
                 if need_half {
                     stop_opt.check()?;
                     let pool = BufferPool::new();
                     let (sub_r, sub_g, sub_b, sw, sh) =
                         subsample_planar_rgb_views_2x(planes, &pool);
-                    let sub_xyb_res = linear_planar_to_xyb_butteraugli_stop(
-                        &sub_r,
-                        &sub_g,
-                        &sub_b,
-                        sw,
-                        sh,
-                        sw,
+                    let sub_xyb_res = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
+                        [&sub_r[..], &sub_g[..], &sub_b[..]].map(|p| imgref::Img::new(p, sw, sh)),
                         intensity_target,
                         &pool,
-                        &stop_opt,
+                        scale,
                     );
                     // B7b: return subsample buffers to pool for reuse
                     pool.put(sub_r);
@@ -747,11 +799,33 @@ impl ButteraugliReference {
         stop: &dyn Stop,
         consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
-        self.compare_region_linear_planes_with_mode(rect, planes, scratch, true, stop, |s, p, m| {
+        self.compare_region_linear_planes_with_pulse(
+            rect,
+            planes,
+            scratch,
+            &how_far::StopOnly::borrowed(stop),
+            consume,
+        )
+    }
+
+    /// Score against parent-cache slices while reporting active-scale channel rows.
+    ///
+    /// # Errors
+    /// Same errors as [`Self::compare_region_linear_planes_with`].
+    pub fn compare_region_linear_planes_with_pulse<T>(
+        &self,
+        rect: (usize, usize, usize, usize),
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        scratch: &mut ButteraugliScratch,
+        pulse: &dyn how_far::Pulse,
+        consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
+    ) -> Result<T, ButteraugliError> {
+        self.compare_region_with_mode(rect, planes, scratch, true, pulse, |s, p, m| {
             consume(s, p, m.expect("requested map"))
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn compare_region_linear_planes_with_mode<T>(
         &self,
         rect: (usize, usize, usize, usize),
@@ -761,7 +835,26 @@ impl ButteraugliReference {
         stop: &dyn Stop,
         consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        self.compare_region_with_mode(
+            rect,
+            planes,
+            scratch,
+            want_map,
+            &how_far::StopOnly::borrowed(stop),
+            consume,
+        )
+    }
+
+    pub(crate) fn compare_region_with_mode<T>(
+        &self,
+        rect: (usize, usize, usize, usize),
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        scratch: &mut ButteraugliScratch,
+        want_map: bool,
+        pulse: &dyn how_far::Pulse,
+        consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+    ) -> Result<T, ButteraugliError> {
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
         self.validate_region(rect)?;
         let (x, y, w, h) = rect;
         validate_linear_planes(planes, w, h)?;
@@ -803,7 +896,7 @@ impl ButteraugliReference {
             scratch,
         };
         loan.region
-            .compare_linear_planes_with_mode(planes, want_map, stop, consume)
+            .compare_linear_planes_with_mode(planes, want_map, pulse, consume)
     }
 
     /// Prepare standardized JXL XYB directly through raw Butteraugli absorbances.
@@ -1777,38 +1870,49 @@ impl ButteraugliReference {
         stop: &dyn Stop,
         consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
-        validate_linear_planes(planes, self.width, self.height)?;
-        self.compare_linear_planes_impl_with(planes, stop, |score, p3, map| {
-            if !score.is_finite() || !p3.is_finite() {
-                return Err(ButteraugliError::NonFiniteResult);
-            }
-            stop.check().map_err(ButteraugliError::Cancelled)?;
-            Ok(consume(score, p3, map))
-        })?
+        self.compare_linear_planes_with_pulse(planes, &how_far::StopOnly::borrowed(stop), consume)
+    }
+
+    /// Lend a pooled full-frame diffmap with exact active-scale channel-row progress.
+    ///
+    /// # Errors
+    /// Same input, cancellation and numerical errors as [`Self::compare_linear_planes_with`].
+    pub fn compare_linear_planes_with_pulse<T>(
+        &self,
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        pulse: &dyn how_far::Pulse,
+        consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
+    ) -> Result<T, ButteraugliError> {
+        self.compare_linear_planes_with_mode(planes, true, pulse, |s, p, m| {
+            consume(s, p, m.expect("requested map"))
+        })
     }
 
     pub(crate) fn compare_linear_planes_with_mode<T>(
         &self,
         planes: [imgref::ImgRef<'_, f32>; 3],
         want_diffmap: bool,
-        stop: &dyn Stop,
+        pulse: &dyn how_far::Pulse,
         consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
         validate_linear_planes(planes, self.width, self.height)?;
         if want_diffmap {
-            return self.compare_linear_planes_impl_with(planes, stop, |score, p3, map| {
-                if !score.is_finite() || !p3.is_finite() {
-                    return Err(ButteraugliError::NonFiniteResult);
-                }
-                stop.check().map_err(ButteraugliError::Cancelled)?;
-                Ok(consume(score, p3, Some(map)))
-            })?;
+            return self.compare_linear_planes_impl_with_pulse(
+                planes,
+                pulse,
+                |score, p3, map| {
+                    if !score.is_finite() || !p3.is_finite() {
+                        return Err(ButteraugliError::NonFiniteResult);
+                    }
+                    pulse.check().map_err(ButteraugliError::Cancelled)?;
+                    Ok(consume(score, p3, Some(map)))
+                },
+            )?;
         }
 
         if self.params.numerics() == crate::Numerics::LibjxlExact {
-            let result = crate::exact::compare_reference_mode(
+            let result = crate::exact::compare_reference_with_pulse(
                 &self.full.psycho,
                 &self.full.mask,
                 self.half.as_ref().map(|s| (&s.psycho, &s.mask)),
@@ -1816,12 +1920,17 @@ impl ButteraugliReference {
                 &self.params,
                 &self.pool,
                 false,
-                stop,
+                pulse,
+                |score, pnorm_3, _| ButteraugliResult {
+                    score,
+                    pnorm_3,
+                    diffmap: None,
+                },
             )?;
             if !result.score.is_finite() || !result.pnorm_3.is_finite() {
                 return Err(ButteraugliError::NonFiniteResult);
             }
-            stop.check().map_err(ButteraugliError::Cancelled)?;
+            pulse.check().map_err(ButteraugliError::Cancelled)?;
             return Ok(consume(result.score, result.pnorm_3, None));
         }
 
@@ -1831,15 +1940,19 @@ impl ButteraugliReference {
         let full_mask = &self.full.mask;
         let half_ref = self.half.as_ref();
         let pool = &self.pool;
-        let stop_opt = stop.may_stop().then_some(stop);
+        let stop_opt = pulse.may_stop().then_some(pulse as &dyn Stop);
 
-        let (rfull, rsub) = maybe_join(
-            || -> Result<(PsychoImage, Image3F), enough::StopReason> {
-                let xyb2 = linear_planes_to_xyb_butteraugli_stop(
+        let (rfull, rsub) = crate::progress::join_scales(
+            pulse,
+            self.height,
+            half_ref.is_some(),
+            |scale| -> Result<(PsychoImage, Image3F), enough::StopReason> {
+                let stop_opt = scale.may_stop().then_some(scale as &dyn Stop);
+                let xyb2 = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
                     planes,
                     intensity_target,
                     pool,
-                    &stop_opt,
+                    scale,
                 )?;
                 let ps2 = separate_frequencies_owned(xyb2, pool, &stop_opt)?;
                 let mut block_diff_ac = match compute_psycho_diff_malta(
@@ -1870,22 +1983,19 @@ impl ButteraugliReference {
                 }
                 Ok((ps2, block_diff_ac))
             },
-            || -> Result<Option<ImageF>, enough::StopReason> {
+            |scale| -> Result<Option<ImageF>, enough::StopReason> {
+                let stop_opt = scale.may_stop().then_some(scale as &dyn Stop);
                 match half_ref {
                     Some(half) => {
                         stop_opt.check()?;
                         let (sub_r, sub_g, sub_b, sw, sh) =
                             subsample_planar_rgb_views_2x(planes, pool);
-                        let sub_xyb_res = linear_planar_to_xyb_butteraugli_stop(
-                            &sub_r,
-                            &sub_g,
-                            &sub_b,
-                            sw,
-                            sh,
-                            sw,
+                        let sub_xyb_res = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
+                            [&sub_r[..], &sub_g[..], &sub_b[..]]
+                                .map(|p| imgref::Img::new(p, sw, sh)),
                             intensity_target,
                             pool,
-                            &stop_opt,
+                            scale,
                         );
                         pool.put(sub_r);
                         pool.put(sub_g);
@@ -1942,7 +2052,7 @@ impl ButteraugliReference {
         if !score.is_finite() || !pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
         Ok(consume(score, pnorm_3, None))
     }
 
@@ -1991,12 +2101,25 @@ impl ButteraugliReference {
         stop: &dyn Stop,
         consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
+        self.compare_linear_planes_impl_with_pulse(
+            planes,
+            &how_far::StopOnly::borrowed(stop),
+            consume,
+        )
+    }
+
+    fn compare_linear_planes_impl_with_pulse<T>(
+        &self,
+        planes: [imgref::ImgRef<'_, f32>; 3],
+        pulse: &dyn how_far::Pulse,
+        consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
+    ) -> Result<T, ButteraugliError> {
         // Cooperative cancellation: outermost per-scale boundary — checked
         // before the scale dispatch below, never inside the kernels.
-        stop.check().map_err(ButteraugliError::Cancelled)?;
+        pulse.check().map_err(ButteraugliError::Cancelled)?;
 
         if self.params.numerics() == crate::Numerics::LibjxlExact {
-            return crate::exact::compare_reference_with(
+            return crate::exact::compare_reference_with_pulse(
                 &self.full.psycho,
                 &self.full.mask,
                 self.half.as_ref().map(|s| (&s.psycho, &s.mask)),
@@ -2004,7 +2127,7 @@ impl ButteraugliReference {
                 &self.params,
                 &self.pool,
                 true,
-                stop,
+                pulse,
                 |s, p, m| consume(s, p, m.expect("requested map")),
             );
         }
@@ -2018,12 +2141,18 @@ impl ButteraugliReference {
         let half_ref = self.half.as_ref();
         let pool = &self.pool;
 
-        let stop = stop.may_stop().then_some(stop);
-
-        let (rdiffmap, rsub) = maybe_join(
-            || -> Result<ImageF, enough::StopReason> {
-                let xyb2 =
-                    linear_planes_to_xyb_butteraugli_stop(planes, intensity_target, pool, &stop)?;
+        let (rdiffmap, rsub) = crate::progress::join_scales(
+            pulse,
+            height,
+            half_ref.is_some(),
+            |scale| -> Result<ImageF, enough::StopReason> {
+                let stop = scale.may_stop().then_some(scale as &dyn Stop);
+                let xyb2 = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
+                    planes,
+                    intensity_target,
+                    pool,
+                    scale,
+                )?;
                 let ps2 = separate_frequencies_owned(xyb2, pool, &stop)?;
                 let dm = compute_diffmap_with_precomputed(
                     full_psycho,
@@ -2036,21 +2165,18 @@ impl ButteraugliReference {
                 ps2.recycle(pool);
                 dm
             },
-            || -> Result<Option<ImageF>, enough::StopReason> {
+            |scale| -> Result<Option<ImageF>, enough::StopReason> {
+                let stop = scale.may_stop().then_some(scale as &dyn Stop);
                 match half_ref {
                     Some(half) => {
                         let (sub_r, sub_g, sub_b, sw, sh) =
                             subsample_planar_rgb_views_2x(planes, pool);
-                        let sub_xyb = linear_planar_to_xyb_butteraugli_stop(
-                            &sub_r,
-                            &sub_g,
-                            &sub_b,
-                            sw,
-                            sh,
-                            sw,
+                        let sub_xyb = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
+                            [&sub_r[..], &sub_g[..], &sub_b[..]]
+                                .map(|p| imgref::Img::new(p, sw, sh)),
                             intensity_target,
                             pool,
-                            &stop,
+                            scale,
                         );
                         pool.put(sub_r);
                         pool.put(sub_g);

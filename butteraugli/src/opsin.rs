@@ -531,7 +531,22 @@ pub(crate) fn linear_planes_to_xyb_butteraugli_stop(
     pool: &BufferPool,
     stop: &dyn Stop,
 ) -> Result<Image3F, enough::StopReason> {
-    let stop = stop.may_stop().then_some(stop);
+    linear_planes_to_xyb_butteraugli_with_pulse(
+        planes,
+        intensity_target,
+        pool,
+        &how_far::StopOnly::borrowed(stop),
+    )
+}
+
+pub(crate) fn linear_planes_to_xyb_butteraugli_with_pulse(
+    planes: [imgref::ImgRef<'_, f32>; 3],
+    intensity_target: f32,
+    pool: &BufferPool,
+    pulse: &dyn how_far::Pulse,
+) -> Result<Image3F, enough::StopReason> {
+    let stop = pulse.may_stop().then_some(pulse as &dyn Stop);
+    let mut pace = how_far::Paced::new(pulse, 24);
     let (width, height) = (planes[0].width(), planes[0].height());
     // Copy planar data directly into Image3F (respecting source stride)
     let mut linear = crate::image::PooledImage3F::from_pool_dirty(width, height, pool);
@@ -553,7 +568,9 @@ pub(crate) fn linear_planes_to_xyb_butteraugli_stop(
         row_b.copy_from_slice(
             &planes[2].buf()[y * planes[2].stride()..y * planes[2].stride() + width],
         );
+        pace.step(3)?;
     }
+    pace.finish()?;
 
     // Apply OpsinDynamicsImage
     opsin_dynamics_image_stop(&linear, intensity_target, pool, &stop)

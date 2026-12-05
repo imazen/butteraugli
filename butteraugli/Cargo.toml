@@ -83,8 +83,9 @@ corpus-tests = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpp-parity", "avx512", "rayon", "iir-blur"))'] }
 
 [dependencies]
+how-far = { version = "0.1.0", default-features = false }
 bytemuck = { version = "1.25.0", optional = true }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", features = ["implementer-helpers"], optional = true }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
 imgref.workspace = true
@@ -98,6 +99,7 @@ enough = "0.4.5"
 # For local C++ parity testing, add jpegli-internals-sys to .cargo/config.toml
 
 [dev-dependencies]
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
 # Exercise scalar and all available SIMD paths in numerics parity tests.
 archmage = { workspace = true, features = ["testable_dispatch"] }
 # Image I/O for testing
