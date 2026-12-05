@@ -2,7 +2,63 @@
 
 Pure Rust port of libjxl's butteraugli perceptual image quality metric.
 
+## Pulse progress
+
+Planar reference preparation and full/region comparison accept additive
+`*_with_pulse` entry points. Planar lending/region stop entry points retain
+signatures and use borrowing `how_far::StopOnly` views; other stop APIs remain
+compatible. Progress units count actual input
+channel-row copies at the active full/half scales, not total kernel cost.
+Only leaf scale handles advance; split parents check cancellation without
+reporting units. `Paced::finish` flushes final batches and checks cancellation.
+`NoPulse` has no live hot-loop reporter. Sequential Exact and adapter phases
+also bypass phase planning whenever reporting is disabled, forwarding the
+original pulse so borrowed stop policies remain active. Fast keeps parallel scale execution;
+Exact retains sequential scale preparation. The adapter forwards `opts.pulse()`
+directly and the shared testkit sweeps every discovered checkpoint for both
+Cancelled and TimedOut with progress required. Subminimum regions report
+TooSmall; other native-invalid region requests report InvalidInput.
+
+## Parent-cache regions and optional ingress
+
+`compare_region_linear_planes_with` shares immutable cached UHF/HF/MF/LF and
+mask allocations at full and half resolution. Region origins must be even when
+the parent has a half scale; extents use ceiling division. Candidate filtering
+has local region boundaries, so fresh-crop and global-map-crop equivalence is
+not promised. Each caller supplies scratch; parent scratch is untouched.
+Region evaluation configures and trims that scratch to the current parent's
+explicit budget or automatic budget based on parent dimensions before lending
+it, including when the caller reuses scratch across parents or unwinds.
+`precompute_bytes` / `estimated_reference_bytes` count plane payloads, as before;
+the `zenpsy` adapter's `reference_memory` also estimates shared backing metadata,
+pool descriptors and wrapper storage, with candidate scratch reported unknown.
+
+`zenpsy` uses pinned unified `FrameView` ingress and implementer helpers. It
+accepts RGB8 sRGB and packed/planar linear RGBF32; rejects pending orientation,
+HDR metadata, unsupported interpretations and sub-8px geometry. Diagnostics are
+opt-in; both numerics lend the native pooled map, including on consumer errors.
+`jxl-xyb` supports default standardized JXL opsin and Fast numerics, with raw
+absorbance blur/downsampling. Algebraically commuting the transform and blur
+introduces rounding differences; SDR/HDR tests bound scores and every map cell.
+
 ## Known Bugs
+
+- **2026-12-05 disabled reporting phase planning (fixed):** Exact preparation,
+  Exact comparison and adapter cold scoring previously allocated Stages plans
+  for NoPulse/StopOnly. The sequential reporting helper now bypasses planning
+  when `may_report()` is false; no-planning and borrowed-stop tests cover the
+  native core/adapter hooks, while diagnostic sweeps cover enabled reporting.
+
+- **2026-12-05 conformance/lint fixes:** shared region contracts exposed
+  subminimum/alignment requests reported as InvalidConfig; the adapter now
+  returns TooSmall/InvalidInput. Strict no-default linting also exposed an
+  unused AVX-512 Malta loader; the helper and V4 callers now share the feature
+  gate. Shared testkit checks and the three lint configurations cover both.
+
+- **2026-12-04 region scratch budget (fixed):** region calls initially installed
+  an unconfigured caller pool, bypassing zero/tiny/automatic parent cache limits.
+  Configure and trim before the pool loan; native and adapter tests cover reuse
+  across parents and recovery after score-only/map consumer panics.
 
 - **2026-10-18 native ARM64 validation:** Exact numerical fingerprints and
   the pinned C++ oracle pass on mac/NEON and scalar permutations (7/7).

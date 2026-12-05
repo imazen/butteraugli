@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pulse-aware planar reference preparation, full-frame lending and parent-cache
+  regions report exact active-scale channel-row progress through `how-far`;
+  existing stop-based APIs remain compatible.
+
+- Parent-cache region evaluation with independently owned scratch, pooled
+  strided planar map lending, and streaming score-only reductions.
+- Optional `zenpsy` adapter with owned references and actual parent-cache
+  `PrepareRegion`; optional `jxl-xyb` bridge with explicit source/viewing targets.
+
 - Add opt-in `Numerics::LibjxlExact`; the default `Fast` mode stays unchanged
   (`186b648b`). See [numerical parity](benchmarks/libjxl-exact.md).
 
@@ -36,12 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The optional `zenpsy` adapter forwards operation pulses directly; shared
+  `zenpsy-testkit` contracts check progress, cancellation and native capabilities.
+
 - Upgrade `archmage` and `magetypes` to `0.9.33`.
 - Move unpublished Margarine research, measurements, and CI to zenmetrics (`ad386c42` in that repository); Butteraugli arithmetic is unchanged.
 - Bump `enough` / `almost-enough` to `0.4.5`, `zenbench` to `0.1.11`, and `zenutils-apidoc` to `0.1.1` (alongside `archmage` / `magetypes` `0.9.32`), and update `Cargo.lock` / `apidoc/Cargo.lock`.
 - Refresh `docs/public-api` snapshots with `zenutils-apidoc 0.1.1` (moving `#[doc(hidden)]` `pub use RGB` to `butteraugli.internal.txt`; no public API changes) and resolve Rust 1.100.0 clippy lints in `examples/libjxl_parity.rs`.
 
 ### Fixed
+
+- Align AVX-512 Malta helper gates with the dispatch feature so no-default
+  builds pass strict unused-code linting.
+- Classify subminimum and invalid adapter regions as input errors.
 
 - Remove the `macos-15-intel` target from `.github/workflows/release.yml` and pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` on the `test-cross` job in `.github/workflows/ci.yml`.
 

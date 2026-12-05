@@ -173,7 +173,15 @@ pub mod opsin;
 pub(crate) mod opsin;
 
 pub mod precompute;
-pub use precompute::ButteraugliReference;
+mod progress;
+pub use precompute::{ButteraugliReference, ButteraugliScratch};
+
+#[cfg(feature = "zenpsy")]
+mod zenpsy_compat;
+#[cfg(feature = "zenpsy")]
+pub use zenpsy_compat::{ButteraugliMetric, ButteraugliRegion, PreparedButteraugli};
+#[cfg(feature = "jxl-xyb")]
+pub mod jxl_xyb;
 
 // Planar linear-light scoring API — the supported surface for callers that
 // already hold planar `f32` linear RGB (encoders, GPU-parity harnesses, batch
@@ -381,6 +389,15 @@ impl std::fmt::Display for ButteraugliError {
                     "score computation produced NaN or infinity (check input pixels)"
                 )
             }
+        }
+    }
+}
+
+impl how_far::AsStopReason for ButteraugliError {
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Cancelled(reason) => Some(*reason),
+            _ => None,
         }
     }
 }

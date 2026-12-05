@@ -1,0 +1,497 @@
+#![cfg(feature = "zenpsy")]
+use butteraugli::{ButteraugliMetric, ButteraugliParams, ButteraugliReference, Img, Numerics};
+use zenpsy_api::{
+    zenpixels::{PixelRect, PixelView, formats},
+    *,
+};
+fn pixels(w: usize, h: usize, delta: u8) -> Vec<u8> {
+    (0..w * h * 3)
+        .map(|i| ((i * 13 + 31) % 233) as u8 + delta)
+        .collect()
+}
+fn frame(data: &[u8], w: u32, h: u32) -> FrameView<'_> {
+    FrameView::Packed(PixelView::new(data, w, h, w as usize * 3, &formats::RGB8_SRGB).unwrap())
+}
+fn values(e: &impl Evaluation) -> Vec<u64> {
+    e.scores().map(|s| s.value.to_bits()).collect()
+}
+#[test]
+fn cold_warm_lending_maps_score_only_and_native_parity() {
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let params = ButteraugliParams::default()
+            .with_numerics(numerics)
+            .with_compute_diffmap(true);
+        let (r, c) = (pixels(33, 25, 0), pixels(33, 25, 3));
+        let (rf, cf) = (frame(&r, 33, 25), frame(&c, 33, 25));
+        let mut metric = ButteraugliMetric::with_params(params.clone());
+        let native = ButteraugliReference::new(&r, 33, 25, params)
+            .unwrap()
+            .compare(&c)
+            .unwrap();
+        let expected = vec![native.score.to_bits(), native.pnorm_3.to_bits()];
+        let cold = metric.evaluate(&rf, &cf, EvalOpts::new()).unwrap();
+        assert_eq!(values(&cold), expected);
+        assert_eq!(cold.maps().count(), 0);
+        let mut warm = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
+        assert!(warm.is_deterministic());
+        for opts in [
+            EvalOpts::new(),
+            EvalOpts::new().with_native_map(),
+            EvalOpts::new().with_map("diffmap"),
+        ] {
+            assert_eq!(values(&warm.evaluate(&cf, opts).unwrap()), expected);
+            let mut calls = 0;
+            warm.with_evaluation(&cf, opts, &mut |e| {
+                calls += 1;
+                assert_eq!(e.primary_score().unwrap().value.to_bits(), expected[0]);
+                assert_eq!(e.primary_map().is_some(), opts.diagnostics());
+                if let Some(m) = e.primary_map() {
+                    for y in 0..25 {
+                        assert_eq!(
+                            m.values.row_as::<f32>(y).unwrap(),
+                            native
+                                .diffmap
+                                .as_ref()
+                                .unwrap()
+                                .rows()
+                                .nth(y as usize)
+                                .unwrap()
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+        }
+        warm.release_scratch();
+        assert_eq!(
+            values(&warm.evaluate(&cf, EvalOpts::new()).unwrap()),
+            expected
+        );
+    }
+}
+#[test]
+fn real_regions_outlive_source_and_match_native_parent_slicing() {
+    let (r, c) = (pixels(64, 64, 0), pixels(31, 25, 3));
+    let factory = ButteraugliMetric::default();
+    let warm = factory
+        .warm_reference(&frame(&r, 64, 64), EvalOpts::new())
+        .unwrap();
+    let mut native = ButteraugliReference::new(&r, 64, 64, ButteraugliParams::default()).unwrap();
+    native.drop_strip_source();
+    drop(r);
+    assert_eq!(warm.region_memory(31, 25).unwrap().persistent_bytes, 0);
+    let mut region = warm
+        .warm_region(PixelRect::new(2, 4, 31, 25), EvalOpts::new())
+        .unwrap();
+    let out = region
+        .evaluate(&frame(&c, 31, 25), EvalOpts::new().with_native_map())
+        .unwrap();
+    // Match native fast LUT exactly via source conversion exposed by new().
+    let linear = ButteraugliReference::new(&c, 31, 25, ButteraugliParams::default())
+        .unwrap()
+        .source_linear_rgb_owned()
+        .unwrap();
+    let p: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        linear
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p[channel])
+            .collect()
+    });
+    let expected = native
+        .compare_region_linear_planes_with(
+            (2, 4, 31, 25),
+            core::array::from_fn(|i| Img::new(&p[i][..], 31, 25)),
+            &mut butteraugli::ButteraugliScratch::default(),
+            &enough::Unstoppable,
+            |s, p, m| {
+                (
+                    s.to_bits(),
+                    p.to_bits(),
+                    m.rows().flatten().copied().collect::<Vec<_>>(),
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(values(&out), vec![expected.0, expected.1]);
+    let m = out.maps().next().unwrap();
+    let map: Vec<_> = (0..25)
+        .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
+        .collect();
+    assert_eq!(map, expected.2);
+    let none = region
+        .evaluate(&frame(&c, 31, 25), EvalOpts::new())
+        .unwrap();
+    assert_eq!(values(&none), values(&out));
+    assert_eq!(none.maps().count(), 0);
+    assert!(
+        warm.warm_region(PixelRect::new(1, 0, 8, 8), EvalOpts::new())
+            .is_err()
+    );
+    assert!(
+        warm.warm_region(PixelRect::new(60, 60, 8, 8), EvalOpts::new())
+            .is_err()
+    );
+}
+#[test]
+fn planar_independent_strides_nan_padding_and_active_nan_validation() {
+    use zenpsy_api::zenpixels::{
+        ColorSpace, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
+    };
+    let (w, h) = (33usize, 25usize);
+    let strides = [36, 38, 40];
+    let mut storage: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        let mut data = vec![f32::NAN; (h - 1) * strides[c] + w];
+        for y in 0..h {
+            for x in 0..w {
+                data[y * strides[c] + x] = ((x * 7 + y * 13 + c * 31) % 251) as f32 / 255.0;
+            }
+        }
+        data
+    });
+    fn make(s: &[Vec<f32>; 3], w: usize, h: usize, strides: [usize; 3]) -> [PlaneView<'_>; 3] {
+        // Owned plane descriptors, borrowed samples are constructed below to
+        // avoid returning views that refer to a local descriptor array.
+        core::array::from_fn::<_, 3, _>(|c| {
+            PlaneView::from_samples_strided(
+                &s[c],
+                w as u32,
+                h as u32,
+                SampleStride(strides[c]),
+                PlaneFormat::new(
+                    [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                    SampleType::F32,
+                ),
+            )
+            .unwrap()
+        })
+    }
+    let descriptors = make(&storage, w, h, strides);
+    let f = FrameView::Planar(
+        PlanarView::new(w as u32, h as u32, &descriptors)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
+    );
+    let factory = ButteraugliMetric::default();
+    let mut warm = factory.warm_reference(&f, EvalOpts::new()).unwrap();
+    assert_eq!(
+        warm.evaluate(&f, EvalOpts::new())
+            .unwrap()
+            .scores()
+            .next()
+            .unwrap()
+            .value,
+        0.0
+    );
+    drop(f);
+    storage[0][0] = f32::NAN;
+    let descriptors = make(&storage, w, h, strides);
+    let bad = FrameView::Planar(
+        PlanarView::new(w as u32, h as u32, &descriptors)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
+    );
+    assert_eq!(
+        warm.evaluate(&bad, EvalOpts::new())
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn one_shot_cancellation_is_latched_and_does_not_poison_warm_or_region_scratch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenpsy_api::how_far::{Stop, StopOnly, StopReason};
+    struct Once {
+        checks: AtomicUsize,
+        trip: usize,
+    }
+    impl Stop for Once {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.checks.fetch_add(1, Ordering::Relaxed) == self.trip {
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let r = pixels(32, 32, 0);
+    let c = pixels(32, 32, 3);
+    let (rf, cf) = (frame(&r, 32, 32), frame(&c, 32, 32));
+    let mut warm = ButteraugliMetric::default()
+        .warm_reference(&rf, EvalOpts::new())
+        .unwrap();
+    let baseline = values(&warm.evaluate(&cf, EvalOpts::new()).unwrap());
+    // Include ingress and native worker-phase boundaries. A transient error
+    // must retain TimedOut and never reach a lending consumer.
+    for trip in [0, 4, 12, 24] {
+        let pulse = StopOnly::new(Once {
+            checks: AtomicUsize::new(0),
+            trip,
+        });
+        let result = warm.with_evaluation(&cf, EvalOpts::new().with_pulse(&pulse), &mut |_| {
+            panic!("cancelled consumer")
+        });
+        assert_eq!(
+            stop_reason(&result.unwrap_err()),
+            Some(StopReason::TimedOut)
+        );
+        assert_eq!(
+            values(&warm.evaluate(&cf, EvalOpts::new()).unwrap()),
+            baseline
+        );
+    }
+    let mut region = warm
+        .warm_region(PixelRect::new(0, 0, 32, 32), EvalOpts::new())
+        .unwrap();
+    let pulse = StopOnly::new(Once {
+        checks: AtomicUsize::new(0),
+        trip: 12,
+    });
+    assert!(
+        region
+            .evaluate(&cf, EvalOpts::new().with_pulse(&pulse))
+            .is_err()
+    );
+    assert_eq!(
+        values(&region.evaluate(&cf, EvalOpts::new()).unwrap()),
+        baseline
+    );
+}
+
+fn profile(size: (u32, u32)) -> zenpsy_testkit::MetricProfile {
+    let mut p = zenpsy_testkit::MetricProfile::new()
+        .with_sample_size(size)
+        .with_primary_map(Some("diffmap"))
+        .with_scalar_keys(&["butteraugli_max", "butteraugli_pnorm3"])
+        .with_max_threads(Some(false));
+    if size.0 >= 32 && size.1 >= 32 {
+        p = p
+            .with_regions(vec![
+                PixelRect::new(0, 0, size.0, size.1),
+                PixelRect::new(2, 4, 17, 19),
+                PixelRect::new(24, 24, 8, 8),
+            ])
+            .with_invalid_regions(vec![PixelRect::new(1, 0, 8, 8), PixelRect::new(0, 1, 8, 8)]);
+    }
+    p
+}
+
+#[test]
+fn shared_metric_prepared_and_region_contracts() {
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let mut metric =
+            ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        let p = profile((32, 32));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_metric(&mut metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared(&mut metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_regions(&metric, &p));
+    }
+}
+
+#[test]
+fn shared_pulse_contracts_require_real_progress_and_preserve_both_stop_reasons() {
+    use zenpsy_testkit::{assert_conformance, pulse};
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        for size in [(8, 8), (17, 19)] {
+            let p = profile(size);
+            let fresh = || {
+                ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics))
+            };
+            let limits = pulse::Limits::new(512, 8192).with_require_progress(true);
+            assert_conformance(pulse::check_metric_pulse(fresh, &p, limits));
+            assert_conformance(pulse::check_prepare_and_score_pulse(fresh, &p, limits));
+            assert_conformance(pulse::check_region_pulse(fresh, &p, limits));
+        }
+    }
+}
+
+#[test]
+fn discover_and_verify_native_operation_checkpoints() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenpsy_testkit::{
+        assert_conformance,
+        pulse::{self, Case},
+    };
+    let r = pixels(17, 19, 0);
+    let c = pixels(17, 19, 3);
+    let (rf, cf) = (frame(&r, 17, 19), frame(&c, 17, 19));
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        for operation in ["prep", "score", "region"] {
+            let observed = AtomicUsize::new(0);
+            assert_conformance(pulse::check_checkpoints(
+                pulse::Limits::new(512, 8192).with_require_progress(true),
+                |pulse| {
+                    let metric = ButteraugliMetric::with_params(
+                        ButteraugliParams::default().with_numerics(numerics),
+                    );
+                    let opts = EvalOpts::new().with_pulse(pulse);
+                    match operation {
+                        "prep" => prepare_reference(&metric, &rf, opts).map(|_| ()),
+                        "score" => {
+                            let mut prepared = prepare_reference(&metric, &rf, EvalOpts::new())?;
+                            prepared.score(&cf, opts.with_native_map()).map(|_| ())
+                        }
+                        _ => {
+                            let parent = prepare_reference(&metric, &rf, EvalOpts::new())?;
+                            let mut region = parent
+                                .prepare_region(PixelRect::new(0, 0, 17, 19), EvalOpts::new())?;
+                            region.score(&cf, opts.with_native_map()).map(|_| ())
+                        }
+                    }
+                },
+                zenpsy_api::stop_reason,
+                |case, trace| {
+                    if case == Case::Uninterrupted {
+                        let mut pending: Vec<_> = trace.progress.iter().collect();
+                        let mut rows = Vec::new();
+                        while let Some(node) = pending.pop() {
+                            if node.children.is_empty() && node.completed > 0 {
+                                assert_eq!(node.total, how_far::Total::Exact(node.completed));
+                                rows.push(node.completed);
+                            }
+                            pending.extend(node.children.iter());
+                        }
+                        rows.sort_unstable();
+                        assert_eq!(rows, vec![30, 57]);
+                    }
+                    if let Case::StopAt { checkpoint, .. } = case {
+                        observed.fetch_max(checkpoint + 1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+            ));
+            eprintln!(
+                "{numerics:?} {operation}: {} cancellation checkpoints swept with both stop reasons",
+                observed.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+#[test]
+fn disabled_reporting_never_plans_and_preserves_borrowed_stops() {
+    use how_far::{
+        Child, Execution, NoPulse, PhaseSpec, PlanError, Pulse, Report, Stop, StopOnly, StopReason,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Guard the native hooks, not the zenpsy checked facade's own operation
+    // plan. Any phase planning inside Butteraugli is a regression here.
+    struct NoPlanning<'a>(&'a dyn Pulse);
+    impl Stop for NoPlanning<'_> {
+        fn check(&self) -> Result<(), StopReason> {
+            self.0.check()
+        }
+        fn may_stop(&self) -> bool {
+            self.0.may_stop()
+        }
+    }
+    impl Report for NoPlanning<'_> {
+        fn advance(&self, completed: u64) {
+            self.0.advance(completed);
+        }
+        fn may_report(&self) -> bool {
+            self.0.may_report()
+        }
+    }
+    impl Pulse for NoPlanning<'_> {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            panic!("disabled reporting must not plan phases");
+        }
+    }
+    struct StopAt {
+        checks: AtomicUsize,
+        trip: usize,
+        reason: StopReason,
+    }
+    impl Stop for StopAt {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.checks.fetch_add(1, Ordering::Relaxed) == self.trip {
+                Err(self.reason)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let reference = pixels(17, 19, 0);
+    let candidate = pixels(17, 19, 3);
+    let (reference, candidate) = (frame(&reference, 17, 19), frame(&candidate, 17, 19));
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let mut metric =
+            ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        let baseline = values(
+            &metric
+                .evaluate(&reference, &candidate, EvalOpts::new())
+                .unwrap(),
+        );
+        let mut prepared = metric.warm_reference(&reference, EvalOpts::new()).unwrap();
+        let parent = metric.warm_reference(&reference, EvalOpts::new()).unwrap();
+        let mut region = parent
+            .warm_region(PixelRect::new(0, 0, 17, 19), EvalOpts::new())
+            .unwrap();
+        for opts in [EvalOpts::new(), EvalOpts::new().with_native_map()] {
+            let counting = StopAt {
+                checks: AtomicUsize::new(0),
+                trip: usize::MAX,
+                reason: StopReason::Cancelled,
+            };
+            let stop_only = StopOnly::borrowed(&counting);
+            for pulse in [&NoPulse as &dyn Pulse, &stop_only] {
+                assert!(!pulse.may_report());
+                let guarded = NoPlanning(pulse);
+                let opts = opts.with_pulse(&guarded);
+                // Cold scoring exercises both Exact sequential core paths as
+                // well as the adapter's sequential prepare/score phases.
+                assert_eq!(
+                    values(&metric.evaluate(&reference, &candidate, opts).unwrap()),
+                    baseline
+                );
+                let mut fresh = metric.warm_reference(&reference, opts).unwrap();
+                assert_eq!(values(&fresh.evaluate(&candidate, opts).unwrap()), baseline);
+                assert_eq!(
+                    values(&prepared.evaluate(&candidate, opts).unwrap()),
+                    baseline
+                );
+                assert_eq!(
+                    values(&region.evaluate(&candidate, opts).unwrap()),
+                    baseline
+                );
+            }
+            assert!(counting.checks.load(Ordering::Relaxed) > 0);
+            for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+                for operation in ["prepare", "cold", "score", "region"] {
+                    // Trip inside native work, after admission has succeeded.
+                    // Returning a replacement NoPulse would swallow this stop.
+                    let stopping = StopAt {
+                        checks: AtomicUsize::new(0),
+                        trip: 12,
+                        reason,
+                    };
+                    let stop_only = StopOnly::borrowed(&stopping);
+                    let guarded = NoPlanning(&stop_only);
+                    let opts = opts.with_pulse(&guarded);
+                    let result = match operation {
+                        "prepare" => metric.warm_reference(&reference, opts).map(|_| ()),
+                        "cold" => metric.evaluate(&reference, &candidate, opts).map(|_| ()),
+                        "score" => prepared.evaluate(&candidate, opts).map(|_| ()),
+                        _ => region.evaluate(&candidate, opts).map(|_| ()),
+                    };
+                    assert_eq!(
+                        stop_reason(&result.unwrap_err()),
+                        Some(reason),
+                        "{numerics:?} {operation}"
+                    );
+                    assert!(stopping.checks.load(Ordering::Relaxed) > 12);
+                }
+            }
+        }
+    }
+}
