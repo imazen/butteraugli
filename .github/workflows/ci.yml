@@ -115,6 +115,10 @@ jobs:
           # (the halo argument needs FIR finite support). See strip.rs Parity.
           - linear-planes,iir-blur
           - linear-planes,internals,unsafe-performance
+          # Opt-in ingress added with the zenpsy-api 0.1 / zenpixels 0.6 port.
+          - zenpsy
+          - jxl-xyb
+          - zenpsy,jxl-xyb,linear-planes
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust

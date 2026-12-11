@@ -79,9 +79,13 @@ fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
 /// Without: slice + try_into with bounds check.
 ///
 /// Only the 16-wide (AVX-512) Malta paths call this, and those are
-/// `#[cfg(target_arch = "x86_64")]` — so the helper is gated identically
+/// gated to x86_64 with the `avx512` feature — so the helper is gated identically
 /// rather than sitting dead on aarch64 / wasm / i686.
-#[cfg(all(target_arch = "x86_64", feature = "unsafe-performance"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "avx512",
+    feature = "unsafe-performance"
+))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
@@ -89,7 +93,11 @@ fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
     unsafe { &*data.as_ptr().add(start).cast::<[f32; 16]>() }
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "unsafe-performance")))]
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "avx512",
+    not(feature = "unsafe-performance")
+))]
 #[inline]
 fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
     data[start..start + 16].try_into().unwrap()
@@ -1474,10 +1482,13 @@ where
     let width = lum0.width();
     let height = lum0.height();
     const PAD: usize = 4;
-    let padded = malta_scaled_differences(lum0, lum1, w_0gt1, w_0lt1, norm1, use_lf, pool);
+    let padded = crate::image::PooledImageF::wrap(
+        malta_scaled_differences(lum0, lum1, w_0gt1, w_0lt1, norm1, use_lf, pool),
+        pool,
+    );
     let pad_stride = padded.stride();
 
-    let mut block_diff_ac = ImageF::from_pool_dirty(width, height, pool);
+    let mut block_diff_ac = crate::image::PooledImageF::from_pool_dirty(width, height, pool);
     let pad_data = padded.data();
 
     // All rows use the interior SIMD path — no border handling needed.
@@ -1491,9 +1502,7 @@ where
         interior_row(pad_data, center_base, pad_stride, width, use_lf, out);
     }
 
-    padded.recycle(pool);
-
-    Ok(block_diff_ac)
+    Ok(block_diff_ac.into_inner())
 }
 
 /// AVX2 dispatch variant: processes 8 interior pixels at a time.
@@ -1551,7 +1560,7 @@ fn malta_diff_map_dispatch_v3(
 /// For 16 consecutive x-positions, each pattern offset maps to a contiguous
 /// f32x16 load since adjacent pixels share the same row data layout.
 /// Processes pixels at center, center+1, ..., center+15 simultaneously.
-#[cfg(target_arch = "x86_64")]
+#[cfg(feature = "avx512")]
 #[archmage::rite]
 fn malta_unit_interior_16x_v4(
     token: archmage::X64V4Token,
@@ -1777,7 +1786,7 @@ fn malta_unit_interior_16x_v4(
 }
 
 /// SIMD LF Malta filter for 16 consecutive interior pixels (AVX-512).
-#[cfg(target_arch = "x86_64")]
+#[cfg(feature = "avx512")]
 #[archmage::rite]
 fn malta_unit_lf_interior_16x_v4(
     token: archmage::X64V4Token,
@@ -1892,7 +1901,7 @@ fn malta_unit_lf_interior_16x_v4(
 
 /// AVX-512 dispatch variant: processes 16 interior pixels at a time.
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_arch = "x86_64")]
+#[cfg(feature = "avx512")]
 #[archmage::arcane]
 fn malta_diff_map_dispatch_v4(
     token: archmage::X64V4Token,

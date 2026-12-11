@@ -1,5 +1,5 @@
 # butteraugli public API — additions from non-default features
-# features: avx512,corpus-tests,iir-blur,internals,linear-planes,rayon,unsafe-performance
+# features: avx512,corpus-tests,iir-blur,internals,jxl-xyb,linear-planes,rayon,unsafe-performance,zenpsy
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,30 +9,34 @@
 
 ## summary
 #
-#   pub modules                                 8
-#   pub types (struct/enum/trait/alias)        13
-#   pub consts/statics                         46
+#   pub modules                                 9
+#   pub types (struct/enum/trait/alias)        17
+#   pub consts/statics                         47
 #   free functions                             27
-#   inherent methods                           71
+#   inherent methods                           80
 #   struct fields                               9
 #   enum variants                               5
-#   trait roster entries (type × trait)        51
-#   auto-trait-complete types                  12
-#   auto-trait exceptions                       1
+#   re-exports                                  1
+#   trait roster entries (type × trait)        61
+#   auto-trait-complete types                  14
+#   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                            8
+#   (root)                           17
 #   blur                              7
 #   consts                           45
 #   image                            36
+#   jxl_xyb                           3
 #   linear_planes                    53
 #   malta                             1
 #   mask                             13
 #   opsin                             8
+#   precompute                        4
 #   psycho                            8
 
-## items (179 lines)
+## items (195 lines)
 
+pub use zenpsy_api
 pub mod blur
 pub fn blur::blur_5x5(&image::ImageF, &[f32; 3], &image::BufferPool) -> image::ImageF
 pub fn blur::blur_mirrored_5x5(&image::ImageF, &[f32; 3], &image::BufferPool) -> image::ImageF
@@ -124,6 +128,10 @@ pub fn image::ImageF::same_size(&self, &Self) -> bool
 pub fn image::ImageF::set(&mut self, usize, usize, f32)
 pub fn image::ImageF::stride(&self) -> usize
 pub fn image::ImageF::width(&self) -> usize
+pub mod jxl_xyb
+pub struct jxl_xyb::JxlXyb<'a>
+pub fn jxl_xyb::JxlXyb<'a>::size(&self) -> (usize, usize)
+pub fn jxl_xyb::JxlXyb<'a>::with_stride([&'a [f32]; 3], usize, usize, usize, f32) -> core::result::Result<Self, ButteraugliError>
 pub mod linear_planes
 #[non_exhaustive] pub enum linear_planes::LinearColorSpace
 pub linear_planes::LinearColorSpace::LinearSrgb
@@ -203,6 +211,8 @@ pub fn opsin::opsin_absorbance(f32, f32, f32, bool) -> (f32, f32, f32)
 pub fn opsin::opsin_dynamics_image(&image::Image3F, f32, &image::BufferPool) -> image::Image3F
 pub fn opsin::srgb_to_linear(u8) -> f32
 pub fn opsin::srgb_to_xyb_butteraugli(&[u8], usize, usize, f32, &image::BufferPool) -> image::Image3F
+pub fn precompute::ButteraugliReference::compare_jxl_xyb(&self, &jxl_xyb::JxlXyb<'_>) -> core::result::Result<ButteraugliResult, ButteraugliError>
+pub fn precompute::ButteraugliReference::new_jxl_xyb(&jxl_xyb::JxlXyb<'_>, ButteraugliParams) -> core::result::Result<Self, ButteraugliError>
 pub mod psycho
 pub struct psycho::PsychoImage
 pub psycho::PsychoImage::hf: [image::ImageF; 2]
@@ -212,13 +222,26 @@ pub psycho::PsychoImage::uhf: [image::ImageF; 2]
 pub fn psycho::PsychoImage::height(&self) -> usize
 pub fn psycho::PsychoImage::width(&self) -> usize
 pub fn psycho::separate_frequencies(&image::Image3F, &image::BufferPool) -> psycho::PsychoImage
+pub struct ButteraugliMetric
+pub const ButteraugliMetric::MAP_KEY: &'static str
+pub fn ButteraugliMetric::new() -> Self
+pub fn ButteraugliMetric::params(&self) -> &ButteraugliParams
+pub fn ButteraugliMetric::with_params(ButteraugliParams) -> Self
+pub fn precompute::ButteraugliReference::compare_jxl_xyb(&self, &jxl_xyb::JxlXyb<'_>) -> core::result::Result<ButteraugliResult, ButteraugliError>
+pub fn precompute::ButteraugliReference::new_jxl_xyb(&jxl_xyb::JxlXyb<'_>, ButteraugliParams) -> core::result::Result<Self, ButteraugliError>
+pub struct ButteraugliRegion<'a>
+pub struct PreparedButteraugli
 
-## trait impls (14 types)
+## trait impls (18 types)
 
+ButteraugliMetric: Clone, Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+ButteraugliRegion<'_>: zenpsy_api::metric::WarmReference
 ButteraugliStripConfig: From<linear_planes::StripMode>
+PreparedButteraugli: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference
 image::BufferPool: Clone, Debug, Default
 image::Image3F: Clone, Debug, Index<usize>, IndexMut<usize>
 image::ImageF: Clone, Debug, Index<(usize, usize)>, IndexMut<(usize, usize)>
+jxl_xyb::JxlXyb<'a>: Clone, Copy
 linear_planes::LinearColorSpace: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
 linear_planes::LinearPlanes<'a>: Clone, Copy, Debug
 linear_planes::Resolution: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
@@ -232,5 +255,7 @@ psycho::PsychoImage: Clone, Debug
 
 ## auto traits
 
-12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+ButteraugliRegion<'a>: !Freeze
+PreparedButteraugli: !Freeze
 image::BufferPool: !Freeze

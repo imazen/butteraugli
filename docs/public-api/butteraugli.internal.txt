@@ -12,7 +12,7 @@
 #   inherent methods                            7
 #   struct fields                               4
 #   enum variants                               2
-#   trait roster entries (type × trait)         7
+#   trait roster entries (type × trait)         8
 #
 # per-module pub lines:
 #   (root)                            7
@@ -35,10 +35,11 @@ pub fn linear_planes::Walk::assert_fields_are_eq(&self)
 pub fn precompute::ButteraugliReference::source_linear_rgb(&self) -> core::option::Option<&[f32]>
 pub fn precompute::ButteraugliReference::source_linear_rgb_owned(&self) -> core::option::Option<alloc::vec::Vec<f32>>
 
-## trait impls (7 types)
+## trait impls (8 types)
 
 ButteraugliStripConfig: TrivialClone
 Numerics: TrivialClone
+jxl_xyb::JxlXyb<'a>: TrivialClone
 linear_planes::LinearColorSpace: TrivialClone
 linear_planes::LinearPlanes<'a>: TrivialClone
 linear_planes::Resolution: TrivialClone

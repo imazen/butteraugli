@@ -26,7 +26,7 @@ exclude = [
 # — it is unstable by contract and 125 items of implementation detail would
 # drown the supported surface.
 [package.metadata.docs.rs]
-features = ["linear-planes"]
+features = ["linear-planes", "zenpsy", "jxl-xyb"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -41,6 +41,10 @@ default = ["rayon", "avx512"]
 # when enabled. Scores are bit-identical to the equivalent default-API calls
 # (tests/linear_planes_parity.rs).
 linear-planes = []
+# Optional standardized JXL XYB ingress.
+jxl-xyb = []
+# Optional zenpsy-api 0.1 adapter (zenpixels 0.6 frames).
+zenpsy = ["dep:zenpsy-api"]
 # Expose internal modules (blur/consts/image/malta/mask/opsin/psycho) for
 # testing/benchmarking. UNSTABLE — no compatibility promise, contents change
 # with any internal refactor. Prefer `linear-planes`, which covers the planar
@@ -79,6 +83,8 @@ corpus-tests = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpp-parity", "avx512", "rayon", "iir-blur"))'] }
 
 [dependencies]
+how-far = { version = "0.1.0", default-features = false }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
 imgref.workspace = true
@@ -92,6 +98,7 @@ enough = "0.4.5"
 # For local C++ parity testing, add jpegli-internals-sys to .cargo/config.toml
 
 [dev-dependencies]
+zenpsy-testkit = "0.1.0"
 # Exercise scalar and all available SIMD paths in numerics parity tests.
 archmage = { workspace = true, features = ["testable_dispatch"] }
 # Image I/O for testing
