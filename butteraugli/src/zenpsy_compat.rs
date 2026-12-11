@@ -3,11 +3,9 @@
 //! Diagnostic maps are borrowed from native scratch, and owned only on request.
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliReference, ButteraugliScratch};
 use imgref::{Img, ImgRef};
-use zenpsy_api::zenpixels::{
-    PixelRect, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
-};
+use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapView, Metric,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapView, Metric,
     MetricError, MetricId, MetricResult, PrepareReference, PrepareRegion, ReferenceMemory, Score,
     ScoreSpec, WarmReference, helpers, whereat,
 };
@@ -22,9 +20,17 @@ pub struct ButteraugliMetric {
     params: ButteraugliParams,
 }
 impl ButteraugliMetric {
+    /// Default native parameters; same as [`Default::default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
     /// Use native parameters. Map generation is controlled by each EvalOpts.
     pub fn with_params(params: ButteraugliParams) -> Self {
         Self { params }
+    }
+    /// Native parameters used for every preparation and comparison.
+    pub fn params(&self) -> &ButteraugliParams {
+        &self.params
     }
 }
 /// Owned prepared parent. Source pixels and operation controls are not retained.
@@ -102,22 +108,25 @@ fn input<'a>(
     let validated = helpers::validate_rgb(frame, opts, (8, 8))
         .map_err(|e| helpers::context(e, "butteraugli"))?;
     if let helpers::RgbInput::LinearPlanar(p) = validated {
-        let plane = |i: usize| -> MetricResult<ImgRef<'_, f32>> {
+        // Borrow single-slab, f32-aligned planes zero-copy. Banded or
+        // unaligned planes fall through to the packing path below.
+        let plane = |i: usize| -> MetricResult<Option<ImgRef<'_, f32>>> {
             let p = &p.planes()[i];
-            let data = bytemuck::try_cast_slice::<u8, f32>(p.data())
-                .map_err(|_| error(ErrorKind::InvalidInput))?;
-            let view = Img::new_stride(
-                data,
-                p.width() as usize,
-                p.height() as usize,
-                p.stride_bytes() / 4,
-            );
+            let Some((data, stride)) = p
+                .as_strided_samples::<f32>()
+                .map_err(|e| MetricError::from_located(ErrorKind::UnsupportedInput, e))?
+            else {
+                return Ok(None);
+            };
+            let view = Img::new_stride(data, p.width() as usize, p.height() as usize, stride);
             if view.rows().flatten().any(|v| !v.is_finite()) {
                 return Err(error(ErrorKind::InvalidInput));
             }
-            Ok(view)
+            Ok(Some(view))
         };
-        return Ok(Input::Borrowed([plane(0)?, plane(1)?, plane(2)?]));
+        if let (Some(r), Some(g), Some(b)) = (plane(0)?, plane(1)?, plane(2)?) {
+            return Ok(Input::Borrowed([r, g, b]));
+        }
     }
     let extracted = helpers::extract_rgb(frame, opts, (8, 8))
         .map_err(|e| helpers::context(e, "butteraugli"))?;
@@ -169,15 +178,8 @@ fn lend(
     let map = map
         .map(|m| -> MetricResult<MapView<'_>> {
             let (w, h) = (m.width() as u32, m.height() as u32);
-            let plane = PlaneView::from_samples_strided(
-                m.buf(),
-                w,
-                h,
-                SampleStride(m.stride()),
-                PlaneFormat::new(PlaneRole::extra(0), SampleType::F32),
-            )
-            .map_err(|e| MetricError::from_located(ErrorKind::Internal, e))?;
-            Ok(MapView::new(&MAP, plane, MapGrid::new(w, h)?))
+            MapView::from_f32_strided(&MAP, m.buf(), w, h, m.stride())
+                .map_err(|e| helpers::context(e, "butteraugli"))
         })
         .transpose()?;
     consumer(&EvaluationRef::new(&Borrowed {

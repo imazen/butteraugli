@@ -26,7 +26,7 @@ exclude = [
 # — it is unstable by contract and 125 items of implementation detail would
 # drown the supported surface.
 [package.metadata.docs.rs]
-features = ["linear-planes"]
+features = ["linear-planes", "zenpsy", "jxl-xyb"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -43,8 +43,8 @@ default = ["rayon", "avx512"]
 linear-planes = []
 # Optional standardized JXL XYB ingress.
 jxl-xyb = []
-# Optional zenpsy-api 0.5 adapter.
-zenpsy = ["dep:zenpsy-api", "dep:bytemuck"]
+# Optional zenpsy-api 0.1 adapter (zenpixels 0.6 frames).
+zenpsy = ["dep:zenpsy-api"]
 # Expose internal modules (blur/consts/image/malta/mask/opsin/psycho) for
 # testing/benchmarking. UNSTABLE — no compatibility promise, contents change
 # with any internal refactor. Prefer `linear-planes`, which covers the planar
@@ -84,8 +84,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpp-parit
 
 [dependencies]
 how-far = { version = "0.1.0", default-features = false }
-bytemuck = { version = "1.25.0", optional = true }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", features = ["implementer-helpers"], optional = true }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
 imgref.workspace = true
@@ -99,7 +98,7 @@ enough = "0.4.5"
 # For local C++ parity testing, add jpegli-internals-sys to .cargo/config.toml
 
 [dev-dependencies]
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
+zenpsy-testkit = "0.1.0"
 # Exercise scalar and all available SIMD paths in numerics parity tests.
 archmage = { workspace = true, features = ["testable_dispatch"] }
 # Image I/O for testing

@@ -178,6 +178,9 @@ pub use precompute::{ButteraugliReference, ButteraugliScratch};
 
 #[cfg(feature = "zenpsy")]
 mod zenpsy_compat;
+/// The `zenpsy-api` contract this adapter implements, and its `zenpixels` 0.6 types.
+#[cfg(feature = "zenpsy")]
+pub use zenpsy_api;
 #[cfg(feature = "zenpsy")]
 pub use zenpsy_compat::{ButteraugliMetric, ButteraugliRegion, PreparedButteraugli};
 #[cfg(feature = "jxl-xyb")]

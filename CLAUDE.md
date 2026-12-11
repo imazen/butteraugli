@@ -33,7 +33,10 @@ it, including when the caller reuses scratch across parents or unwinds.
 the `zenpsy` adapter's `reference_memory` also estimates shared backing metadata,
 pool descriptors and wrapper storage, with candidate scratch reported unknown.
 
-`zenpsy` uses pinned unified `FrameView` ingress and implementer helpers. It
+`zenpsy` targets crates.io `zenpsy-api` 0.1.0 (zenpixels 0.6) `FrameView` ingress and
+implementer helpers; zensim's `src/zenpsy.rs` is the sibling reference adapter.
+Linear planar input is borrowed only when each plane is one f32-aligned slab
+(`as_strided_samples`); banded planes take the packing path, bit-identical. It
 accepts RGB8 sRGB and packed/planar linear RGBF32; rejects pending orientation,
 HDR metadata, unsupported interpretations and sub-8px geometry. Diagnostics are
 opt-in; both numerics lend the native pooled map, including on consumer errors.

@@ -494,7 +494,8 @@ functions, and read it by field/method.
 - **`linear-planes`**: the [`linear_planes`](https://docs.rs/butteraugli/latest/butteraugli/linear_planes/)
   module — a documented, supported API for callers that already hold planar
   linear-light `f32` planes. See [Planar linear-light input](#planar-linear-light-input).
-- **`zenpsy`**: optional `zenpsy-api` adapter with owned reference preparation,
+- **`zenpsy`**: optional `zenpsy-api` 0.1 adapter (`zenpixels` 0.6 frames, re-exported as
+  `zenpsy_api::zenpixels`) with owned reference preparation,
   pooled diagnostic lending, score-only defaults, and parent-cache regions.
   Accepts BT.709 sRGB RGB8 or linear RGBF32 packed/planar input (minimum 8×8).
 - **`jxl-xyb`**: direct standardized JXL XYB ingress through

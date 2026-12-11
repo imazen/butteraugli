@@ -495,3 +495,108 @@ fn disabled_reporting_never_plans_and_preserves_borrowed_stops() {
         }
     }
 }
+
+/// zenpixels 0.6 planes may be banded (not one slab). Those cannot be borrowed
+/// zero-copy and take the adapter's packing path; scores and every map bit must
+/// still equal the borrowed single-slab path for the same samples.
+#[test]
+fn banded_planar_input_matches_borrowed_planar_bit_exactly() {
+    use zenpsy_api::zenpixels::{
+        BandSizing, ColorSpace, PlanarBuf, PlanarView, PlaneFormat, PlaneRole, PlaneView,
+        SampleStride, SampleType,
+    };
+    let (w, h) = (37u32, 29u32);
+    let formats =
+        [PlaneRole::R, PlaneRole::G, PlaneRole::B].map(|r| PlaneFormat::new(r, SampleType::F32));
+    let sample = |x: u32, y: u32, c: usize, delta: f32| {
+        ((x * 7 + y * 13 + c as u32 * 31) % 251) as f32 / 255.0 + delta
+    };
+    let strides = [w as usize + 3, w as usize + 5, w as usize + 9];
+    let slab = |delta: f32| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            let mut data = vec![f32::NAN; (h as usize - 1) * strides[c] + w as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    data[y as usize * strides[c] + x as usize] = sample(x, y, c, delta);
+                }
+            }
+            data
+        })
+    };
+    let banded = |delta: f32| -> PlanarBuf {
+        let mut buf = PlanarBuf::new_banded(w, h, &formats, BandSizing::RowsPerBand(4)).unwrap();
+        {
+            let mut view = buf.as_view_mut();
+            for (c, plane) in view.planes_mut().iter_mut().enumerate() {
+                for y in 0..h {
+                    let row = plane.row_as_mut::<f32>(y).unwrap();
+                    for x in 0..w {
+                        row[x as usize] = sample(x, y, c, delta);
+                    }
+                }
+            }
+        }
+        buf.with_color(ColorSpace::LINEAR_SRGB)
+    };
+    let (ra, ca) = (slab(0.0), slab(0.01));
+    fn views<'a>(
+        s: &'a [Vec<f32>; 3],
+        w: u32,
+        h: u32,
+        strides: [usize; 3],
+        formats: [PlaneFormat; 3],
+    ) -> [PlaneView<'a>; 3] {
+        core::array::from_fn(|c| {
+            PlaneView::from_samples_strided(&s[c], w, h, SampleStride(strides[c]), formats[c])
+                .unwrap()
+        })
+    }
+    let (rv, cv) = (
+        views(&ra, w, h, strides, formats),
+        views(&ca, w, h, strides, formats),
+    );
+    fn slab_frame<'a>(v: &'a [PlaneView<'a>; 3], w: u32, h: u32) -> FrameView<'a> {
+        FrameView::Planar(
+            PlanarView::new(w, h, v)
+                .unwrap()
+                .with_color(ColorSpace::LINEAR_SRGB),
+        )
+    }
+    let (rb, cb) = (banded(0.0), banded(0.01));
+    let (rbv, cbv) = (rb.as_view(), cb.as_view());
+    assert!(rbv.planes()[0].is_banded() && cbv.planes()[0].is_banded());
+    let outputs = |r: &FrameView<'_>, c: &FrameView<'_>, numerics| {
+        let metric =
+            ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        let mut warm = metric.warm_reference(r, EvalOpts::new()).unwrap();
+        let out = warm.evaluate(c, EvalOpts::new().with_native_map()).unwrap();
+        let m = out.maps().next().unwrap();
+        let map: Vec<u32> = (0..h)
+            .flat_map(|y| m.values.row_as::<f32>(y).unwrap().to_vec())
+            .map(f32::to_bits)
+            .collect();
+        (values(&out), map)
+    };
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let expected = outputs(&slab_frame(&rv, w, h), &slab_frame(&cv, w, h), numerics);
+        assert!(f64::from_bits(expected.0[0]) > 0.0);
+        let mixed_ref = outputs(
+            &FrameView::Planar(rbv.clone()),
+            &slab_frame(&cv, w, h),
+            numerics,
+        );
+        let mixed_cand = outputs(
+            &slab_frame(&rv, w, h),
+            &FrameView::Planar(cbv.clone()),
+            numerics,
+        );
+        let both = outputs(
+            &FrameView::Planar(rbv.clone()),
+            &FrameView::Planar(cbv.clone()),
+            numerics,
+        );
+        assert_eq!(mixed_ref, expected, "{numerics:?} banded reference");
+        assert_eq!(mixed_cand, expected, "{numerics:?} banded candidate");
+        assert_eq!(both, expected, "{numerics:?} banded both");
+    }
+}

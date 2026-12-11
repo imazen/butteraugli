@@ -15,8 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Parent-cache region evaluation with independently owned scratch, pooled
   strided planar map lending, and streaming score-only reductions.
-- Optional `zenpsy` adapter with owned references and actual parent-cache
-  `PrepareRegion`; optional `jxl-xyb` bridge with explicit source/viewing targets.
+- Optional `zenpsy` adapter (crates.io `zenpsy-api` 0.1.0, `zenpixels` 0.6
+  frames) with owned references and actual parent-cache `PrepareRegion`;
+  single-slab linear planes are borrowed zero-copy, banded planes are packed
+  with bit-identical results. Optional `jxl-xyb` bridge with explicit
+  source/viewing targets.
 
 - Add opt-in `Numerics::LibjxlExact`; the default `Fast` mode stays unchanged
   (`186b648b`). See [numerical parity](benchmarks/libjxl-exact.md).
@@ -46,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The optional `zenpsy` adapter forwards operation pulses directly; shared
-  `zenpsy-testkit` contracts check progress, cancellation and native capabilities.
+  `zenpsy-testkit` 0.1.0 contracts check progress, cancellation and native capabilities.
 
 - Upgrade `archmage` and `magetypes` to `0.9.33`.
 - Move unpublished Margarine research, measurements, and CI to zenmetrics (`ad386c42` in that repository); Butteraugli arithmetic is unchanged.
