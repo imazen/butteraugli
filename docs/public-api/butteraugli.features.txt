@@ -11,7 +11,7 @@
 #
 #   pub modules                                 9
 #   pub types (struct/enum/trait/alias)        17
-#   pub consts/statics                         46
+#   pub consts/statics                         47
 #   free functions                             27
 #   inherent methods                           80
 #   struct fields                               9
@@ -22,7 +22,7 @@
 #   auto-trait exceptions                       3
 #
 # per-module pub lines:
-#   (root)                           16
+#   (root)                           17
 #   blur                              7
 #   consts                           45
 #   image                            36
@@ -34,7 +34,7 @@
 #   precompute                        4
 #   psycho                            8
 
-## items (194 lines)
+## items (195 lines)
 
 pub use zenpsy_api
 pub mod blur
@@ -223,6 +223,7 @@ pub fn psycho::PsychoImage::height(&self) -> usize
 pub fn psycho::PsychoImage::width(&self) -> usize
 pub fn psycho::separate_frequencies(&image::Image3F, &image::BufferPool) -> psycho::PsychoImage
 pub struct ButteraugliMetric
+pub const ButteraugliMetric::MAP_KEY: &'static str
 pub fn ButteraugliMetric::new() -> Self
 pub fn ButteraugliMetric::params(&self) -> &ButteraugliParams
 pub fn ButteraugliMetric::with_params(ButteraugliParams) -> Self

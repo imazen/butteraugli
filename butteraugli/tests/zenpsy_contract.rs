@@ -32,12 +32,19 @@ fn cold_warm_lending_maps_score_only_and_native_parity() {
         let cold = metric.evaluate(&rf, &cf, EvalOpts::new()).unwrap();
         assert_eq!(values(&cold), expected);
         assert_eq!(cold.maps().count(), 0);
+        assert_eq!(ButteraugliMetric::MAP_KEY, "butteraugli.diffmap");
+        assert_eq!(metric.primary_map_key(), Some(ButteraugliMetric::MAP_KEY));
         let mut warm = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
         assert!(warm.is_deterministic());
+        let unprefixed = warm.evaluate(&cf, EvalOpts::new().with_map("diffmap"));
+        assert_eq!(
+            unprefixed.err().map(|e| e.error().kind()),
+            Some(ErrorKind::NoMap)
+        );
         for opts in [
             EvalOpts::new(),
             EvalOpts::new().with_native_map(),
-            EvalOpts::new().with_map("diffmap"),
+            EvalOpts::new().with_map(ButteraugliMetric::MAP_KEY),
         ] {
             assert_eq!(values(&warm.evaluate(&cf, opts).unwrap()), expected);
             let mut calls = 0;
@@ -268,9 +275,9 @@ fn one_shot_cancellation_is_latched_and_does_not_poison_warm_or_region_scratch()
 fn profile(size: (u32, u32)) -> zenpsy_testkit::MetricProfile {
     let mut p = zenpsy_testkit::MetricProfile::new()
         .with_sample_size(size)
-        .with_primary_map(Some("diffmap"))
+        .with_primary_map(Some("butteraugli.diffmap"))
         .with_scalar_keys(&["butteraugli_max", "butteraugli_pnorm3"])
-        .with_max_threads(Some(false));
+        .with_max_threads(Some(true));
     if size.0 >= 32 && size.1 >= 32 {
         p = p
             .with_regions(vec![

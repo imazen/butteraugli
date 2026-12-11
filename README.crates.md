@@ -490,6 +490,8 @@ functions, and read it by field/method.
   `zenpsy_api::zenpixels`) with owned reference preparation,
   pooled diagnostic lending, score-only defaults, and parent-cache regions.
   Accepts BT.709 sRGB RGB8 or linear RGBF32 packed/planar input (minimum 8×8).
+  The opt-in map key is `butteraugli.diffmap`; `max_threads` is a worker
+  ceiling (runs serially when the current pool is larger), bit-identical.
 - **`jxl-xyb`**: direct standardized JXL XYB ingress through
   `jxl_xyb::JxlXyb` and `ButteraugliReference::{new_jxl_xyb, compare_jxl_xyb}`.
   Uses the default JXL opsin matrix and explicit source intensity; supports

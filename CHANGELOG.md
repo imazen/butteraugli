@@ -18,8 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `zenpsy` adapter (crates.io `zenpsy-api` 0.1.0, `zenpixels` 0.6
   frames) with owned references and actual parent-cache `PrepareRegion`;
   single-slab linear planes are borrowed zero-copy, banded planes are packed
-  with bit-identical results. Optional `jxl-xyb` bridge with explicit
-  source/viewing targets.
+  with bit-identical results. Scores are `butteraugli_max` and
+  `butteraugli_pnorm3`; the opt-in per-pixel map is `butteraugli.diffmap`
+  (`ButteraugliMetric::MAP_KEY`). `EvalOpts::with_max_threads(n)` is an
+  advisory ceiling: native fork-join stays on the calling thread unless the
+  current rayon pool has at most `n` workers, with bit-identical results.
+  Optional `jxl-xyb` bridge with explicit source/viewing targets.
 
 - Add opt-in `Numerics::LibjxlExact`; the default `Fast` mode stays unchanged
   (`186b648b`). See [numerical parity](benchmarks/libjxl-exact.md).

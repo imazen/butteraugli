@@ -35,6 +35,9 @@ pool descriptors and wrapper storage, with candidate scratch reported unknown.
 
 `zenpsy` targets crates.io `zenpsy-api` 0.1.0 (zenpixels 0.6) `FrameView` ingress and
 implementer helpers; zensim's `src/zenpsy.rs` is the sibling reference adapter.
+Map key `butteraugli.diffmap` follows zensim's `<family>.diffmap`. `max_threads`
+goes through `diff::with_thread_ceiling`: a thread-local flag makes `maybe_join`
+run inline when the current rayon pool exceeds the ceiling (no pool is built).
 Linear planar input is borrowed only when each plane is one f32-aligned slab
 (`as_strided_samples`); banded planes take the packing path, bit-identical. It
 accepts RGB8 sRGB and packed/planar linear RGBF32; rejects pending orientation,

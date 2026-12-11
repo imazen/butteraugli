@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: butteraugli.txt 168 lines (supported surface) | butteraugli.features.txt 216 added (features: avx512,corpus-tests,iir-blur,internals,jxl-xyb,linear-planes,rayon,unsafe-performance,zenpsy) | butteraugli.internal.txt 21 lines (21 hidden + 0 excluded-feature)
+# files: butteraugli.txt 168 lines (supported surface) | butteraugli.features.txt 217 added (features: avx512,corpus-tests,iir-blur,internals,jxl-xyb,linear-planes,rayon,unsafe-performance,zenpsy) | butteraugli.internal.txt 21 lines (21 hidden + 0 excluded-feature)
 
 ## summary
 #

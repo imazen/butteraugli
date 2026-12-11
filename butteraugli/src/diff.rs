@@ -17,8 +17,46 @@ use enough::Stop;
 use imgref::ImgRef;
 use rgb::{RGB, RGB8};
 
-/// Conditional parallelism: uses rayon::join when the `rayon` feature is enabled,
-/// otherwise runs both closures sequentially on the current thread.
+#[cfg(feature = "rayon")]
+std::thread_local! {
+    /// Set by [`with_thread_ceiling`] when the caller's worker ceiling is
+    /// below the current rayon pool; [`maybe_join`] then stays on this thread.
+    static SERIAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` within an advisory worker ceiling.
+///
+/// `None` leaves scheduling unchanged. `Some(n)` keeps butteraugli's
+/// fork-join on the calling thread unless the current rayon pool already has
+/// at most `n` workers, so the computation never uses more than `n` threads.
+/// No pool is created. Serial and parallel execution are bit-identical: the
+/// joined closures are independent and each writes only its own outputs.
+/// Without the `rayon` feature everything is serial and `f` runs unchanged.
+#[cfg_attr(not(feature = "rayon"), allow(unused_variables))]
+#[cfg_attr(not(feature = "zenpsy"), allow(dead_code))] // only the zenpsy adapter caps threads
+pub(crate) fn with_thread_ceiling<R>(
+    max_threads: Option<core::num::NonZeroUsize>,
+    f: impl FnOnce() -> R,
+) -> R {
+    #[cfg(feature = "rayon")]
+    if let Some(n) = max_threads
+        && rayon::current_num_threads() > n.get()
+    {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SERIAL.with(|s| s.set(self.0));
+            }
+        }
+        let _restore = Restore(SERIAL.with(|s| s.replace(true)));
+        return f();
+    }
+    f()
+}
+
+/// Conditional parallelism: uses rayon::join when the `rayon` feature is enabled
+/// and no [`with_thread_ceiling`] scope has made this thread serial; otherwise
+/// runs both closures sequentially on the current thread.
 #[cfg(feature = "rayon")]
 pub(crate) fn maybe_join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
@@ -27,7 +65,11 @@ where
     RA: Send,
     RB: Send,
 {
-    rayon::join(a, b)
+    if SERIAL.with(core::cell::Cell::get) {
+        (a(), b())
+    } else {
+        rayon::join(a, b)
+    }
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -1349,5 +1391,46 @@ mod tests {
             compute_butteraugli_impl(&rgb1, &rgb2, width, height, &ButteraugliParams::default());
 
         assert!(result.score > 0.0, "Should have non-zero score");
+    }
+}
+
+#[cfg(all(test, feature = "rayon"))]
+mod thread_ceiling_tests {
+    use super::{maybe_join, with_thread_ceiling};
+    use core::num::NonZeroUsize;
+    use std::thread::{ThreadId, current};
+
+    fn sides() -> (ThreadId, (ThreadId, ThreadId)) {
+        let here = current().id();
+        let busy = || {
+            // Long enough that an idle worker steals the second closure.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            current().id()
+        };
+        (here, maybe_join(busy, busy))
+    }
+
+    #[test]
+    fn ceiling_below_pool_keeps_fork_join_on_the_calling_thread() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for n in [1, 2, 3] {
+                let (here, (a, b)) = with_thread_ceiling(NonZeroUsize::new(n), sides);
+                assert_eq!((a, b), (here, here), "ceiling {n}");
+            }
+            // The flag is scoped: restored after the call and after a panic.
+            let unwound = std::panic::catch_unwind(|| {
+                with_thread_ceiling(NonZeroUsize::new(1), || panic!("ceiling body"))
+            });
+            assert!(unwound.is_err());
+            let stolen = (0..20).any(|_| {
+                let (_, (a, b)) = with_thread_ceiling(NonZeroUsize::new(4), sides);
+                a != b
+            });
+            assert!(stolen, "a ceiling at the pool size keeps rayon scheduling");
+        });
     }
 }

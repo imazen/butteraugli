@@ -12,7 +12,8 @@ use zenpsy_api::{
 
 static MAX: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower).with_perfect(0.0);
 static P3: ScoreSpec = ScoreSpec::new("butteraugli_pnorm3", Direction::Lower).with_perfect(0.0);
-static MAP: ScoreSpec = ScoreSpec::new("diffmap", Direction::Lower).with_perfect(0.0);
+static MAP: ScoreSpec =
+    ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower).with_perfect(0.0);
 
 /// Configured optional adapter; all preparation results own their reference cache.
 #[derive(Clone, Debug, Default)]
@@ -20,6 +21,9 @@ pub struct ButteraugliMetric {
     params: ButteraugliParams,
 }
 impl ButteraugliMetric {
+    /// Key of the per-pixel diffmap, lent only when `EvalOpts::with_map`
+    /// requests it.
+    pub const MAP_KEY: &'static str = "butteraugli.diffmap";
     /// Default native parameters; same as [`Default::default`].
     pub fn new() -> Self {
         Self::default()
@@ -72,12 +76,13 @@ fn native_error(e: ButteraugliError, opts: EvalOpts<'_>) -> whereat::At<MetricEr
 fn controls(opts: EvalOpts<'_>) -> MetricResult<()> {
     opts.checkpoint()
         .map_err(|e| helpers::context(e, "butteraugli"))?;
-    helpers::validate_map_request(opts, ["diffmap"])
-        .map_err(|e| helpers::context(e, "butteraugli"))?;
-    if opts.max_threads().is_some() {
-        return Err(error(ErrorKind::UnsupportedRequest));
-    }
-    Ok(())
+    helpers::validate_map_request(opts, [ButteraugliMetric::MAP_KEY])
+        .map_err(|e| helpers::context(e, "butteraugli"))
+}
+/// Honors `EvalOpts::max_threads` as an advisory ceiling: native fork-join
+/// runs on the calling thread unless the current pool is already within it.
+fn bounded<R>(opts: EvalOpts<'_>, f: impl FnOnce() -> R) -> R {
+    crate::diff::with_thread_ceiling(opts.max_threads(), f)
 }
 enum Input<'a> {
     Borrowed([ImgRef<'a, f32>; 3]),
@@ -196,7 +201,7 @@ fn own(
         let mut values = Vec::new();
         e.visit_scores(|s| values.push(s.value));
         let mut maps = Vec::new();
-        if let Some(m) = e.map("diffmap") {
+        if let Some(m) = e.map(ButteraugliMetric::MAP_KEY) {
             let plane = m.values;
             let (w, h) = (plane.width() as usize, plane.height() as usize);
             let mut data = helpers::reserved(w * h)?;
@@ -233,7 +238,7 @@ impl Metric for ButteraugliMetric {
             .with_config("iir_blur", cfg!(feature = "iir-blur"))
     }
     fn primary_map_key(&self) -> Option<&str> {
-        Some("diffmap")
+        Some(Self::MAP_KEY)
     }
     fn evaluate(
         &mut self,
@@ -287,11 +292,13 @@ impl PrepareReference for ButteraugliMetric {
     }
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         let input = input(r, o, &self.params)?;
-        let mut reference = ButteraugliReference::new_linear_planes_with_pulse(
-            input.planes(),
-            self.params.clone(),
-            o.pulse(),
-        )
+        let mut reference = bounded(o, || {
+            ButteraugliReference::new_linear_planes_with_pulse(
+                input.planes(),
+                self.params.clone(),
+                o.pulse(),
+            )
+        })
         .map_err(|e| native_error(e, o))?;
         reference.shrink_to_fit();
         Ok(PreparedButteraugli { reference })
@@ -324,14 +331,16 @@ impl WarmReference for PreparedButteraugli {
             return Err(error(ErrorKind::DimensionMismatch));
         }
         let input = input(c, o, self.reference.params())?;
-        self.reference
-            .compare_linear_planes_with_mode(
+        let reference = &self.reference;
+        bounded(o, || {
+            reference.compare_linear_planes_with_mode(
                 input.planes(),
                 o.diagnostics(),
                 o.pulse(),
                 |s, p, m| lend(s, p, m, f),
             )
-            .map_err(|e| native_error(e, o))?
+        })
+        .map_err(|e| native_error(e, o))?
     }
 }
 impl PrepareRegion for PreparedButteraugli {
@@ -389,16 +398,18 @@ impl WarmReference for ButteraugliRegion<'_> {
             return Err(error(ErrorKind::DimensionMismatch));
         }
         let input = input(c, o, self.parent.params())?;
-        self.parent
-            .compare_region_with_mode(
-                self.rect,
+        let (parent, rect, scratch) = (self.parent, self.rect, &mut self.scratch);
+        bounded(o, || {
+            parent.compare_region_with_mode(
+                rect,
                 input.planes(),
-                &mut self.scratch,
+                scratch,
                 o.diagnostics(),
                 o.pulse(),
                 |s, p, m| lend(s, p, m, f),
             )
-            .map_err(|e| native_error(e, o))?
+        })
+        .map_err(|e| native_error(e, o))?
     }
 }
 
@@ -474,6 +485,67 @@ mod region_budget_tests {
                 }
                 core::mem::swap(&mut region.scratch, &mut reused);
             }
+        }
+    }
+
+    /// Every max_threads ceiling must give the same score and map bits as
+    /// unrestricted rayon scheduling, across cold, warm and region paths.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn max_threads_serial_and_parallel_are_bit_identical() {
+        use core::num::NonZeroUsize;
+        let pixels = |w: usize, h: usize, d: usize| -> Vec<u8> {
+            (0..w * h * 3)
+                .map(|i| ((i * 13 + 31 + d * (i % 7)) % 251) as u8)
+                .collect()
+        };
+        let (r, c, rc) = (pixels(67, 53, 0), pixels(67, 53, 3), pixels(33, 29, 5));
+        fn view(d: &[u8], w: u32, h: u32) -> FrameView<'_> {
+            FrameView::Packed(PixelView::new(d, w, h, w as usize * 3, &formats::RGB8_SRGB).unwrap())
+        }
+        let (rf, cf, rcf) = (view(&r, 67, 53), view(&c, 67, 53), view(&rc, 33, 29));
+        fn bits(m: &ButteraugliMetric, o: EvalOpts<'_>, f: [&FrameView<'_>; 3]) -> Vec<u64> {
+            let mut out = Vec::new();
+            let mut cold = m.clone();
+            let owned = cold.evaluate(f[0], f[1], o).unwrap();
+            out.extend(owned.scores().map(|s| s.value.to_bits()));
+            let mut push = |e: &EvaluationRef<'_>| {
+                e.visit_scores(|s| out.push(s.value.to_bits()));
+                let map = e.map(ButteraugliMetric::MAP_KEY).unwrap();
+                for y in 0..map.values.height() {
+                    let row = map.values.row_as::<f32>(y).unwrap();
+                    out.extend(row.iter().map(|v| u64::from(v.to_bits())));
+                }
+                Ok(())
+            };
+            let mut warm = m.warm_reference(f[0], o).unwrap();
+            warm.with_evaluation(f[1], o, &mut push).unwrap();
+            let mut region = warm.warm_region(PixelRect::new(6, 12, 33, 29), o).unwrap();
+            region.with_evaluation(f[2], o, &mut push).unwrap();
+            out
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+            let m = ButteraugliMetric::with_params(
+                ButteraugliParams::default().with_numerics(numerics),
+            );
+            let base = EvalOpts::new().with_map(ButteraugliMetric::MAP_KEY);
+            let frames = [&rf, &cf, &rcf];
+            let expected = pool.install(|| bits(&m, base, frames));
+            assert!(expected.len() > 67 * 53 + 33 * 29);
+            for n in [1, 2, 3, 4, 64] {
+                let o = base.with_max_threads(NonZeroUsize::new(n).unwrap());
+                assert_eq!(
+                    pool.install(|| bits(&m, o, frames)),
+                    expected,
+                    "{numerics:?} n={n}"
+                );
+                assert_eq!(bits(&m, o, frames), expected, "{numerics:?} global n={n}");
+            }
+            assert_eq!(bits(&m, base, frames), expected, "{numerics:?} global");
         }
     }
 }
