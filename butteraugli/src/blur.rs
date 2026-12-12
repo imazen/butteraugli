@@ -253,7 +253,7 @@ fn convolve_horizontal_interior_v3(
 }
 
 /// AVX-512 non-transposing horizontal convolution interior.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::rite]
 #[allow(clippy::too_many_arguments)]
 fn convolve_horizontal_interior_v4(
@@ -746,7 +746,7 @@ fn convolve_vertical_v3(
 }
 
 /// AVX-512 vertical convolution.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::rite]
 fn convolve_vertical_v4(
     token: archmage::X64V4Token,
@@ -1368,7 +1368,7 @@ fn compute_scaled_kernel<'a>(kernel: &[f32], buf: &'a mut [f32; MAX_KERNEL_SIZE]
     &buf[..kernel.len()]
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::arcane]
 fn gaussian_blur_dispatch_v4(
     token: archmage::X64V4Token,
@@ -1581,7 +1581,7 @@ pub(crate) fn blur_with_border_stop(
     )
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::arcane]
 fn blur_with_border_dispatch_v4(
     token: archmage::X64V4Token,
@@ -1851,7 +1851,7 @@ pub(crate) fn blur_mirrored_5x5_stop(
     )
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::arcane]
 fn blur_mirrored_5x5_v4(
     token: archmage::X64V4Token,

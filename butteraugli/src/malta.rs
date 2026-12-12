@@ -1407,7 +1407,7 @@ fn malta_diff_map_dispatch_v3(
 /// For 16 consecutive x-positions, each pattern offset maps to a contiguous
 /// f32x16 load since adjacent pixels share the same row data layout.
 /// Processes pixels at center, center+1, ..., center+15 simultaneously.
-#[cfg(feature = "avx512")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::rite]
 fn malta_unit_interior_16x_v4(
     token: archmage::X64V4Token,
@@ -1592,7 +1592,7 @@ fn malta_unit_interior_16x_v4(
 }
 
 /// SIMD LF Malta filter for 16 consecutive interior pixels (AVX-512).
-#[cfg(feature = "avx512")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::rite]
 fn malta_unit_lf_interior_16x_v4(
     token: archmage::X64V4Token,
@@ -1699,7 +1699,7 @@ fn malta_unit_lf_interior_16x_v4(
 
 /// AVX-512 dispatch variant: processes 16 interior pixels at a time.
 #[allow(clippy::too_many_arguments)]
-#[cfg(feature = "avx512")]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[archmage::arcane]
 fn malta_diff_map_dispatch_v4(
     token: archmage::X64V4Token,
