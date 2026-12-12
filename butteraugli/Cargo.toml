@@ -54,6 +54,10 @@ internals = []
 # Use unchecked indexing in hot loops (Malta filters) for ~6% fewer instructions.
 # Safety: each function pre-validates the full access range with an assert!().
 unsafe-performance = []
+# Forbid all unsafe code. Overrides `unsafe-performance` wherever it is enabled
+# in the dependency graph: with both features, the crate builds the safe paths
+# under `#![forbid(unsafe_code)]`.
+forbid-unsafe = []
 # Multi-threaded parallelism via rayon. Enabled by default.
 rayon = ["dep:rayon"]
 # AVX-512 runtime dispatch (code paths compiled but only used if CPU supports).

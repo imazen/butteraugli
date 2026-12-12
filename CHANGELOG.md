@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `forbid-unsafe` feature: builds under `#![forbid(unsafe_code)]` and overrides
+  `unsafe-performance` anywhere in the dependency graph. Default builds (without
+  `unsafe-performance`) now also forbid unsafe code.
+
 - Pulse-aware planar reference preparation, full-frame lending and parent-cache
   regions report exact active-scale channel-row progress through `how-far`;
   existing stop-based APIs remain compatible.

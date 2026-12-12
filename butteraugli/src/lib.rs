@@ -65,6 +65,7 @@
 //! - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution — faster on
 //!   non-AVX-512 hardware but NOT score-parity with libjxl; off by default
 //! - **`unsafe-performance`**: unchecked indexing in hot loops (pre-validated ranges)
+//! - **`forbid-unsafe`**: forbid all unsafe code, overriding `unsafe-performance`
 //! - **`linear-planes`**: the `linear_planes` module — a small, documented,
 //!   supported API for callers holding planar linear-light `f32` planes
 //!   (typed strided inputs, a reference builder for repeated scoring,
@@ -77,6 +78,10 @@
 //! - <https://github.com/google/butteraugli>
 //! - <https://github.com/libjxl/libjxl>
 
+#![cfg_attr(
+    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))),
+    forbid(unsafe_code)
+)]
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 // `(a + b) * 0.5` is the literal libjxl formula at every site that trips this

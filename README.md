@@ -19,15 +19,16 @@
   </picture>
 </a>
 
-A pure-Rust port of **butteraugli**, the perceptual image-difference metric originated
-by Jyrki Alakuijala and maintained in [libjxl](https://github.com/libjxl/libjxl). It models human vision —
-opsin dynamics, an opponent XYB color space, visual masking, and multi-scale
-frequency analysis — to estimate how different two images *look*, where
-pixel-wise metrics like PSNR and MSE do not. Scores are validated against
-libjxl's `butteraugli_main` to within FMA rounding noise. No C dependencies;
-runtime SIMD dispatch (AVX-512 / AVX2 / SSE4.2 / NEON / WASM) via
-[`archmage`](https://crates.io/crates/archmage); safe Rust by default
-(`unsafe-performance` is opt-in).
+A pure-Rust port of **butteraugli**, the perceptual image-difference metric
+originated by Jyrki Alakuijala and maintained in [libjxl](https://github.com/libjxl/libjxl).
+It scores how different two images *look* to a person, where pixel metrics like
+PSNR and MSE do not.
+
+- **Matches libjxl:** scores agree with libjxl's `butteraugli_main` to within FMA rounding noise.
+- **Pure Rust, safe by default:** no C dependencies; the `unsafe-performance`
+  feature is opt-in, and `forbid-unsafe` overrides it anywhere in the build.
+- **Fast everywhere:** runtime SIMD dispatch (AVX-512 / AVX2 / SSE4.2 / NEON / WASM)
+  via [`archmage`](https://crates.io/crates/archmage).
 
 ## Quick start
 
@@ -55,73 +56,6 @@ println!("butteraugli score: {:.4}", result.score); // < 1.0 good, > 2.0 visible
 root, so you don't need to add `imgref` or `rgb` to your own `Cargo.toml`. If
 your decoder hands you a flat `Vec<u8>`, see
 [From a flat `Vec<u8>`](#from-a-flat-vecu8-of-rgb-bytes) below.
-
-## Progress and cancellation
-
-`ButteraugliReference::new_linear_planes_with_pulse`,
-`compare_linear_planes_with_pulse`, and
-`compare_region_linear_planes_with_pulse` accept `&dyn how_far::Pulse`.
-Each active full/half scale reports exact counts of ingested channel rows;
-these units describe input preparation rather than total kernel cost. Pass
-`how_far::NoPulse` when no progress or cancellation is needed. Existing
-stop-based entry points remain available, and the optional `zenpsy` adapter
-forwards each operation's pulse directly.
-
-## Numerical mode
-
-`Numerics::Fast` is the default. For comparisons against libjxl v0.12,
-select `ButteraugliParams::new().with_numerics(Numerics::LibjxlExact)`
-(or `linear_planes::ScorerBuilder::with_numerics`). Exact uses the pinned
-AVX2 oracle's arithmetic on every SIMD tier and always uses FIR, including
-with `iir-blur`. It costs more CPU time; last bits can still differ from C++.
-See [parity and performance](benchmarks/libjxl-exact.md).
-
-## Speed and memory
-
-For one reference and many candidates, use `ButteraugliReference` or the
-`linear-planes` feature's `ScorerBuilder`: both reuse reference-side analysis.
-Scratch-cache settings change allocation behavior, not scores or diffmap pixels.
-The cache API and automatic policy below are part of **unreleased 0.9.4**
-([review PR](https://github.com/imazen/butteraugli/pull/17)).
-
-| Choice | API | Speed and RAM characteristics |
-|---|---|---|
-| **Automatic (default)** | `ButteraugliParams::default()` | Budget 24 padded image planes, capped at **256 MiB per reference**. Smaller images get an image-sized reuse cache; large images stop growing retained scratch. |
-| **Fast reuse** | `.with_scratch_cache_bytes(bytes)` | A larger budget permits more reuse between candidates and can reduce allocation/zero-fill work. Up to 48 buffers; memory is allocated as needed. Tune the bytes for your image sizes and number of simultaneous references. |
-| **Low retained memory** | `.with_scratch_cache_bytes(0)` | Keep the reference precompute, retain no idle scratch. Comparisons allocate scratch again, so this trades reuse for lower retained RAM. Active working memory remains. |
-| **Lower peak working memory** | `butteraugli_strip(..., rows)` or `ScorerBuilder::with_walk(Walk::Strip(...))` | Process strips plus halo rows instead of full-image working planes. Smaller strips reduce those planes but repeat halo work. See [strip modes and score limits](#repeated-comparisons-and-bounded-memory). |
-
-```rust
-use butteraugli::{ButteraugliParams, ButteraugliReference};
-
-let automatic = ButteraugliParams::default();
-let lowmem = ButteraugliParams::default().with_scratch_cache_bytes(0);
-// Illustrative explicit budget, not a measured optimum for every image:
-let fast = ButteraugliParams::default().with_scratch_cache_bytes(512 * 1024 * 1024);
-let reference = ButteraugliReference::new(&ref_rgb, width, height, fast)?;
-let result = reference.compare(&candidate_rgb)?;
-```
-
-With `linear-planes`, the same override is
-`ScorerBuilder::new().with_scratch_cache_bytes(bytes).build(&reference_planes)`.
-`scratch_cache_bytes()` returns `None` for automatic sizing or `Some(bytes)` for
-an override. One-shot and strip calls ignore this cache setting. Whole-image
-construction uses its smaller eight-buffer pool before configuring the reuse
-cache; cloning preserves the policy with an empty cache. Explicit budgets have
-no minimum and are never rounded up: `1` byte retains no scratch buffers because
-no nonempty float buffer fits.
-
-**Cache bytes are not peak RSS.** The limit counts idle float-buffer capacities,
-not persistent reference data, active scratch, inputs, outputs, or allocator and
-cache bookkeeping. Budget each concurrent reference separately. Use
-`estimated_planar_peak_bytes(width, height, &params)` for planar admission
-accounting, `memory_bytes()` / `precompute_bytes()` to inspect retained storage,
-and `shrink_to_fit()` to release idle scratch between batches.
-
-The automatic policy is a bounded starting point, not a claim of optimal speed.
-Quiet-host tuning is deferred; the
-[configuration record](https://github.com/imazen/butteraugli/blob/scratch-cache-budget/benchmarks/cache_tuning_2026-10-12.md)
-labels the earlier busy-host measurements as exploratory.
 
 ## What is butteraugli?
 
@@ -174,11 +108,6 @@ butteraugli --help
 
 ## Library usage
 
-```toml
-[dependencies]
-butteraugli = "0.9.4"
-```
-
 ### Input formats
 
 | Function | Input type | Color space | Use case |
@@ -203,22 +132,6 @@ scale your linear data so `1.0` is the mastering/display peak and set
 to linear before the same scaling. Negative values are clamped to `0.0` inside
 the opsin stage; NaN/Inf inputs are rejected with
 `ButteraugliError::NonFiniteResult`.
-
-### Example
-
-```rust
-use butteraugli::{butteraugli, ButteraugliParams, Img, RGB8};
-
-let original: Vec<RGB8> = load_image();
-let compressed: Vec<RGB8> = load_compressed();
-
-let img1 = Img::new(original, width, height);
-let img2 = Img::new(compressed, width, height);
-
-let result = butteraugli(img1.as_ref(), img2.as_ref(), &ButteraugliParams::default())?;
-
-println!("Score: {:.4}", result.score);
-```
 
 ### From a flat `Vec<u8>` of RGB bytes
 
@@ -364,6 +277,8 @@ re-allocation on the next `compare`, no loss of the warm-reference speedup);
 strip comparison will follow (subsequent `compare_strip*` calls then return
 `InvalidParameter`).
 
+**Scoring a region against a cached parent.** `ButteraugliReference::compare_region_linear_planes_with` scores a candidate against zero-copy slices of the parent's cached frequency/mask planes. It requires an in-bounds region at least 8×8 and, for a multiresolution parent, an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent region calls do not use the parent scratch pool. Region filtering uses local boundaries, so results differ from fresh reference-crop preparation and from cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
+
 **Strip mode for very large images.** The strip API bounds peak memory by walking
 the image in horizontal strips, at equivalent wall time:
 
@@ -426,8 +341,8 @@ comparison to bail:
 ```toml
 [dependencies]
 butteraugli = "0.9.4"
-enough = "0.4.4"          # only if you name the Stop trait directly
-almost-enough = "0.4.4"   # the Stopper / SyncStopper cancellation tokens
+enough = "0.4"            # only if you name the Stop trait directly
+almost-enough = "0.4"     # the Stopper / SyncStopper cancellation tokens
 ```
 
 ```rust
@@ -457,6 +372,69 @@ shape) if you need Release/Acquire ordering to publish other writes alongside th
 cancel. Both satisfy `&dyn enough::Stop`. A pre-cancelled token
 (`Stopper::cancelled()`) makes the very first per-scale check bail before any
 per-pixel work runs.
+
+## Speed and memory
+
+For one reference and many candidates, use `ButteraugliReference` or the
+`linear-planes` feature's `ScorerBuilder`: both reuse reference-side analysis.
+Scratch-cache settings change allocation behavior, not scores or diffmap pixels.
+
+| Choice | API | Speed and RAM characteristics |
+|---|---|---|
+| **Automatic (default)** | `ButteraugliParams::default()` | Budget 24 padded image planes, capped at **256 MiB per reference**. Smaller images get an image-sized reuse cache; large images stop growing retained scratch. |
+| **Fast reuse** | `.with_scratch_cache_bytes(bytes)` | A larger budget permits more reuse between candidates and can reduce allocation/zero-fill work. Up to 48 buffers; memory is allocated as needed. Tune the bytes for your image sizes and number of simultaneous references. |
+| **Low retained memory** | `.with_scratch_cache_bytes(0)` | Keep the reference precompute, retain no idle scratch. Comparisons allocate scratch again, so this trades reuse for lower retained RAM. Active working memory remains. |
+| **Lower peak working memory** | `butteraugli_strip(..., rows)` or `ScorerBuilder::with_walk(Walk::Strip(...))` | Process strips plus halo rows instead of full-image working planes. Smaller strips reduce those planes but repeat halo work. See [strip modes and score limits](#repeated-comparisons-and-bounded-memory). |
+
+```rust
+use butteraugli::{ButteraugliParams, ButteraugliReference};
+
+let automatic = ButteraugliParams::default();
+let lowmem = ButteraugliParams::default().with_scratch_cache_bytes(0);
+// Illustrative explicit budget, not a measured optimum for every image:
+let fast = ButteraugliParams::default().with_scratch_cache_bytes(512 * 1024 * 1024);
+let reference = ButteraugliReference::new(&ref_rgb, width, height, fast)?;
+let result = reference.compare(&candidate_rgb)?;
+```
+
+With `linear-planes`, the same override is
+`ScorerBuilder::new().with_scratch_cache_bytes(bytes).build(&reference_planes)`.
+`scratch_cache_bytes()` returns `None` for automatic sizing or `Some(bytes)` for
+an override. One-shot and strip calls ignore this cache setting. Whole-image
+construction uses its smaller eight-buffer pool before configuring the reuse
+cache; cloning preserves the policy with an empty cache. Explicit budgets have
+no minimum and are never rounded up: `1` byte retains no scratch buffers because
+no nonempty float buffer fits.
+
+**Cache bytes are not peak RSS.** The limit counts idle float-buffer capacities,
+not persistent reference data, active scratch, inputs, outputs, or allocator and
+cache bookkeeping. Budget each concurrent reference separately. Use
+`estimated_planar_peak_bytes(width, height, &params)` for planar admission
+accounting, `memory_bytes()` / `precompute_bytes()` to inspect retained storage,
+and `shrink_to_fit()` to release idle scratch between batches.
+
+The automatic policy is a bounded starting point, not a claim of optimal speed;
+see the [configuration record](https://github.com/imazen/butteraugli/blob/main/benchmarks/cache_tuning_2026-10-12.md).
+
+## Numerical mode
+
+`Numerics::Fast` is the default. For comparisons against libjxl v0.12,
+select `ButteraugliParams::new().with_numerics(Numerics::LibjxlExact)`
+(or `linear_planes::ScorerBuilder::with_numerics`). Exact uses the pinned
+AVX2 oracle's arithmetic on every SIMD tier and always uses FIR, including
+with `iir-blur`. It costs more CPU time; last bits can still differ from C++.
+See [parity and performance](benchmarks/libjxl-exact.md).
+
+## Progress and cancellation
+
+`ButteraugliReference::new_linear_planes_with_pulse`,
+`compare_linear_planes_with_pulse`, and
+`compare_region_linear_planes_with_pulse` accept `&dyn how_far::Pulse`.
+Each active full/half scale reports exact counts of ingested channel rows;
+these units describe input preparation rather than total kernel cost. Pass
+`how_far::NoPulse` when no progress or cancellation is needed. Existing
+stop-based entry points remain available, and the optional `zenpsy` adapter
+forwards each operation's pulse directly.
 
 ## Errors and result types
 
@@ -489,8 +467,11 @@ functions, and read it by field/method.
 - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it).
 - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution; faster on
   non-AVX-512 hardware but not score-parity with libjxl — off by default.
-- **`unsafe-performance`**: unchecked indexing in hot loops (~6% fewer
-  instructions; each function pre-validates the full access range).
+- **`unsafe-performance`**: unchecked indexing in hot loops and no zero-fill
+  of fresh scratch (about 5% faster single-threaded, 7% multi-threaded on a
+  2048×2048 one-shot; each function pre-validates the full access range).
+- **`forbid-unsafe`**: build with `#![forbid(unsafe_code)]` even when
+  `unsafe-performance` is enabled elsewhere in the dependency graph.
 - **`linear-planes`**: the [`linear_planes`](https://docs.rs/butteraugli/latest/butteraugli/linear_planes/)
   module — a documented, supported API for callers that already hold planar
   linear-light `f32` planes. See [Planar linear-light input](#planar-linear-light-input).
@@ -651,19 +632,11 @@ Provide RGB input unless using the opt-in `jxl-xyb` bridge. That bridge
 reconstructs raw Butteraugli absorbances algebraically, then applies dynamic
 adaptation. It accepts standardized XYB, after undoing encoder-specific scaling.
 
-`ButteraugliReference::compare_region_linear_planes_with` scores a candidate
-against zero-copy slices of the parent's cached frequency/mask planes. It
-requires an in-bounds region at least 8×8 and, for a multiresolution parent,
-an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent
-region calls do not use the parent scratch pool. Region filtering uses local
-boundaries, so results differ from fresh reference-crop preparation and from
-cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
-
 
 ## References
 
 - [JPEG XL reference implementation (libjxl)](https://github.com/libjxl/libjxl) — canonical source for butteraugli
-- [Butteraugli theory paper](https://github.com/google/butteraugli/blob/master/doc/butteraugli-theory.pdf)
+- [Original google/butteraugli repository](https://github.com/google/butteraugli) (archived)
 
 This crate ports from libjxl's `lib/extras/butteraugli.cc`, where butteraugli
 development continued after the original
