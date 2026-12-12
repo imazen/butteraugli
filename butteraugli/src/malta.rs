@@ -11,97 +11,57 @@
 //! The implementation uses safe Rust with direct slice indexing for interior
 //! pixels and fixed-size array windows for border pixels.
 //!
-//! With the `unsafe-performance` feature, interior functions use unchecked
-//! indexing after a single bounds assertion, eliminating per-access bounds
-//! checks for ~6% fewer instructions.
+//! Interior kernels materialize the 9x9 stencil footprint as fixed-width row
+//! windows once per scalar pixel or SIMD chunk. That proves the bounds of every
+//! vector load to LLVM while preserving the exact libjxl accumulation order.
 
 use crate::image::{BufferPool, ImageF};
 use enough::Stop;
 
-/// Read a single f32 from a data slice.
-///
-/// With `unsafe-performance`: unchecked access (caller must pre-validate range).
-/// Without: normal bounds-checked indexing.
-#[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn data_at(data: &[f32], idx: usize) -> f32 {
-    // SAFETY: callers assert the full access range before any calls to this function.
-    unsafe { *data.get_unchecked(idx) }
-}
-
-#[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
+/// Load a fixed-size row slice after the caller-visible range has been validated.
 #[inline]
-fn data_at(data: &[f32], idx: usize) -> f32 {
-    data[idx]
+fn fixed_row<const N: usize>(data: &[f32], start: usize) -> &[f32; N] {
+    data[start..start + N].try_into().unwrap()
 }
 
-/// Load 8 contiguous f32 values as a fixed-size array reference.
+/// Define the nine fixed-width row windows used by one Malta evaluation.
 ///
-/// With `unsafe-performance`: pointer cast (caller must pre-validate range).
-/// Without: slice + try_into with bounds check.
-///
-/// Only the 8-wide Malta paths call this, and every one of them is gated to
-/// x86_64 (v3/AVX2), aarch64 (NEON) or wasm32 (simd128) — so the helper
-/// carries the same gate rather than sitting dead on i686 and armv7, both of
-/// which are supported CI targets.
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    ),
-    all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))
-))]
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
-    // SAFETY: callers assert the full access range before any calls to this function.
-    unsafe { &*data.as_ptr().add(start).cast::<[f32; 8]>() }
+/// Malta's access footprint is a 9x9 pixel neighborhood. For SIMD evaluation
+/// of `lanes` adjacent output pixels, each row access is a contiguous vector
+/// starting at one of nine horizontal offsets (-4..=4 relative to the first
+/// output pixel). A row window of `lanes + 8` values covers every one of
+/// those loads exactly. Materializing the nine rows as fixed-size arrays
+/// proves every inner-loop access to LLVM without per-load bounds checks.
+macro_rules! define_malta_rows {
+    ($name:ident, $span:literal, $lanes:literal) => {
+        struct $name<'a> {
+            rows: [&'a [f32; $span]; 9],
+        }
+
+        impl<'a> $name<'a> {
+            #[inline]
+            fn load(data: &'a [f32], center: usize, stride: usize) -> Self {
+                let xs4 = 4 * stride;
+                let reach = xs4 + 4;
+                assert!(center >= reach && center + reach + ($lanes - 1) < data.len());
+                let first = center - xs4;
+                Self {
+                    rows: core::array::from_fn(|row| fixed_row(data, first + row * stride - 4)),
+                }
+            }
+        }
+    };
 }
 
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    ),
-    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))
-))]
-#[inline]
-fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
-    data[start..start + 8].try_into().unwrap()
-}
-
-/// Load 16 contiguous f32 values as a fixed-size array reference.
-///
-/// With `unsafe-performance`: pointer cast (caller must pre-validate range).
-/// Without: slice + try_into with bounds check.
-///
-/// Only the 16-wide (AVX-512) Malta paths call this, and those are
-/// gated to x86_64 with the `avx512` feature — so the helper is gated identically
-/// rather than sitting dead on aarch64 / wasm / i686.
-#[cfg(all(
+define_malta_rows!(MaltaRows9, 9, 1);
+#[cfg(any(
     target_arch = "x86_64",
-    feature = "avx512",
-    all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))
+    target_arch = "aarch64",
+    target_arch = "wasm32"
 ))]
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
-    // SAFETY: callers assert the full access range before any calls to this function.
-    unsafe { &*data.as_ptr().add(start).cast::<[f32; 16]>() }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    feature = "avx512",
-    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))
-))]
-#[inline]
-fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
-    data[start..start + 16].try_into().unwrap()
-}
+define_malta_rows!(MaltaRows16, 16, 8);
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+define_malta_rows!(MaltaRows24, 24, 16);
 
 /// Access a pixel in a 9x9 window at offset (dx, dy) from center.
 /// Center is at (4, 4), so valid offsets are -4..=4.
@@ -559,237 +519,189 @@ fn extract_window(data: &ImageF, x: usize, y: usize) -> [f32; 81] {
 /// Caller must ensure the pixel is at least 4 pixels from all borders.
 #[inline]
 fn malta_unit_interior(data: &[f32], center: usize, stride: usize) -> f32 {
-    let xs = stride;
-    let xs2 = xs + xs;
-    let xs3 = xs2 + xs;
-    let xs4 = xs3 + xs;
+    let rows = MaltaRows9::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4)
-    let reach = xs4 + 4;
-    assert!(center >= reach && center + reach < data.len());
-
-    macro_rules! at {
-        ($off:expr) => {
-            data_at(data, ($off) as usize)
+    macro_rules! atrow {
+        ($dy:expr, $dx:expr) => {
+            rows.rows[$dy][$dx]
         };
     }
 
-    let c = center;
     let mut retval = 0.0f32;
 
     // Pattern 1: x grows, y constant (horizontal line)
     {
-        let sum = at!(c - 4)
-            + at!(c - 3)
-            + at!(c - 2)
-            + at!(c - 1)
-            + at!(c)
-            + at!(c + 1)
-            + at!(c + 2)
-            + at!(c + 3)
-            + at!(c + 4);
+        let sum = atrow!(4, 0)
+            + atrow!(4, 1)
+            + atrow!(4, 2)
+            + atrow!(4, 3)
+            + atrow!(4, 4)
+            + atrow!(4, 5)
+            + atrow!(4, 6)
+            + atrow!(4, 7)
+            + atrow!(4, 8);
         retval += sum * sum;
     }
 
     // Pattern 2: y grows, x constant (vertical line)
     {
-        let sum = at!(c - xs4)
-            + at!(c - xs3)
-            + at!(c - xs2)
-            + at!(c - xs)
-            + at!(c)
-            + at!(c + xs)
-            + at!(c + xs2)
-            + at!(c + xs3)
-            + at!(c + xs4);
+        let sum = atrow!(0, 4)
+            + atrow!(1, 4)
+            + atrow!(2, 4)
+            + atrow!(3, 4)
+            + atrow!(4, 4)
+            + atrow!(5, 4)
+            + atrow!(6, 4)
+            + atrow!(7, 4)
+            + atrow!(8, 4);
         retval += sum * sum;
     }
 
     // Pattern 3: both grow (diagonal \)
     {
-        let sum = at!(c - xs3 - 3)
-            + at!(c - xs2 - 2)
-            + at!(c - xs - 1)
-            + at!(c)
-            + at!(c + xs + 1)
-            + at!(c + xs2 + 2)
-            + at!(c + xs3 + 3);
+        let sum = atrow!(1, 1)
+            + atrow!(2, 2)
+            + atrow!(3, 3)
+            + atrow!(4, 4)
+            + atrow!(5, 5)
+            + atrow!(6, 6)
+            + atrow!(7, 7);
         retval += sum * sum;
     }
 
     // Pattern 4: y grows, x shrinks (diagonal /)
     {
-        let sum = at!(c - xs3 + 3)
-            + at!(c - xs2 + 2)
-            + at!(c - xs + 1)
-            + at!(c)
-            + at!(c + xs - 1)
-            + at!(c + xs2 - 2)
-            + at!(c + xs3 - 3);
+        let sum = atrow!(1, 7)
+            + atrow!(2, 6)
+            + atrow!(3, 5)
+            + atrow!(4, 4)
+            + atrow!(5, 3)
+            + atrow!(6, 2)
+            + atrow!(7, 1);
         retval += sum * sum;
     }
 
     // Pattern 5: y grows -4 to 4, x shrinks 1 -> -1
-    {
-        let sum = at!(c - xs4 + 1)
-            + at!(c - xs3 + 1)
-            + at!(c - xs2 + 1)
-            + at!(c - xs)
-            + at!(c)
-            + at!(c + xs)
-            + at!(c + xs2 - 1)
-            + at!(c + xs3 - 1)
-            + at!(c + xs4 - 1);
-        retval += sum * sum;
-    }
+    let q5 = {
+        let sum = atrow!(0, 5)
+            + atrow!(1, 5)
+            + atrow!(2, 5)
+            + atrow!(3, 4)
+            + atrow!(4, 4)
+            + atrow!(5, 4)
+            + atrow!(6, 3)
+            + atrow!(7, 3)
+            + atrow!(8, 3);
+        sum * sum
+    };
+    retval += q5;
 
     // Pattern 6: y grows -4 to 4, x grows -1 -> 1
-    {
-        let sum = at!(c - xs4 - 1)
-            + at!(c - xs3 - 1)
-            + at!(c - xs2 - 1)
-            + at!(c - xs)
-            + at!(c)
-            + at!(c + xs)
-            + at!(c + xs2 + 1)
-            + at!(c + xs3 + 1)
-            + at!(c + xs4 + 1);
-        retval += sum * sum;
-    }
+    let q6 = {
+        let sum = atrow!(0, 3)
+            + atrow!(1, 3)
+            + atrow!(2, 3)
+            + atrow!(3, 4)
+            + atrow!(4, 4)
+            + atrow!(5, 4)
+            + atrow!(6, 5)
+            + atrow!(7, 5)
+            + atrow!(8, 5);
+        sum * sum
+    };
+    retval += q6;
 
     // Pattern 7: x grows -4 to 4, y grows -1 to 1
-    {
-        let sum = at!(c - 4 - xs)
-            + at!(c - 3 - xs)
-            + at!(c - 2 - xs)
-            + at!(c - 1)
-            + at!(c)
-            + at!(c + 1)
-            + at!(c + 2 + xs)
-            + at!(c + 3 + xs)
-            + at!(c + 4 + xs);
-        retval += sum * sum;
-    }
+    let q7 = {
+        let sum = atrow!(3, 0)
+            + atrow!(3, 1)
+            + atrow!(3, 2)
+            + atrow!(4, 3)
+            + atrow!(4, 4)
+            + atrow!(4, 5)
+            + atrow!(5, 6)
+            + atrow!(5, 7)
+            + atrow!(5, 8);
+        sum * sum
+    };
+    retval += q7;
 
     // Pattern 8: x grows -4 to 4, y shrinks 1 to -1
-    {
-        let sum = at!(c - 4 + xs)
-            + at!(c - 3 + xs)
-            + at!(c - 2 + xs)
-            + at!(c - 1)
-            + at!(c)
-            + at!(c + 1)
-            + at!(c + 2 - xs)
-            + at!(c + 3 - xs)
-            + at!(c + 4 - xs);
-        retval += sum * sum;
-    }
+    let q8 = {
+        let sum = atrow!(5, 0)
+            + atrow!(5, 1)
+            + atrow!(5, 2)
+            + atrow!(4, 3)
+            + atrow!(4, 4)
+            + atrow!(4, 5)
+            + atrow!(3, 6)
+            + atrow!(3, 7)
+            + atrow!(3, 8);
+        sum * sum
+    };
+    retval += q8;
 
     // Pattern 9: steep diagonal (2:1 slope)
     {
-        let sum = at!(c - xs3 - 2)
-            + at!(c - xs2 - 1)
-            + at!(c - xs - 1)
-            + at!(c)
-            + at!(c + xs + 1)
-            + at!(c + xs2 + 1)
-            + at!(c + xs3 + 2);
+        let sum = atrow!(1, 2)
+            + atrow!(2, 3)
+            + atrow!(3, 3)
+            + atrow!(4, 4)
+            + atrow!(5, 5)
+            + atrow!(6, 5)
+            + atrow!(7, 6);
         retval += sum * sum;
     }
 
     // Pattern 10: steep diagonal other way
     {
-        let sum = at!(c - xs3 + 2)
-            + at!(c - xs2 + 1)
-            + at!(c - xs + 1)
-            + at!(c)
-            + at!(c + xs - 1)
-            + at!(c + xs2 - 1)
-            + at!(c + xs3 - 2);
+        let sum = atrow!(1, 6)
+            + atrow!(2, 5)
+            + atrow!(3, 5)
+            + atrow!(4, 4)
+            + atrow!(5, 3)
+            + atrow!(6, 3)
+            + atrow!(7, 2);
         retval += sum * sum;
     }
 
     // Pattern 11: shallow diagonal (1:2 slope)
     {
-        let sum = at!(c - xs2 - 3)
-            + at!(c - xs - 2)
-            + at!(c - xs - 1)
-            + at!(c)
-            + at!(c + xs + 1)
-            + at!(c + xs + 2)
-            + at!(c + xs2 + 3);
+        let sum = atrow!(2, 1)
+            + atrow!(3, 2)
+            + atrow!(3, 3)
+            + atrow!(4, 4)
+            + atrow!(5, 5)
+            + atrow!(5, 6)
+            + atrow!(6, 7);
         retval += sum * sum;
     }
 
     // Pattern 12: shallow diagonal other way
     {
-        let sum = at!(c - xs2 + 3)
-            + at!(c - xs + 2)
-            + at!(c - xs + 1)
-            + at!(c)
-            + at!(c + xs - 1)
-            + at!(c + xs - 2)
-            + at!(c + xs2 - 3);
+        let sum = atrow!(2, 7)
+            + atrow!(3, 6)
+            + atrow!(3, 5)
+            + atrow!(4, 4)
+            + atrow!(5, 3)
+            + atrow!(5, 2)
+            + atrow!(6, 1);
         retval += sum * sum;
     }
 
     // Patterns 13-16: duplicates of 8,7,6,5 (9 samples each)
 
     // Pattern 13: curved line pattern (same as 8)
-    {
-        let sum = at!(c - 4 + xs)
-            + at!(c - 3 + xs)
-            + at!(c - 2 + xs)
-            + at!(c - 1)
-            + at!(c)
-            + at!(c + 1)
-            + at!(c + 2 - xs)
-            + at!(c + 3 - xs)
-            + at!(c + 4 - xs);
-        retval += sum * sum;
-    }
+    retval += q8;
 
     // Pattern 14: curved line other direction (same as 7)
-    {
-        let sum = at!(c - 4 - xs)
-            + at!(c - 3 - xs)
-            + at!(c - 2 - xs)
-            + at!(c - 1)
-            + at!(c)
-            + at!(c + 1)
-            + at!(c + 2 + xs)
-            + at!(c + 3 + xs)
-            + at!(c + 4 + xs);
-        retval += sum * sum;
-    }
+    retval += q7;
 
     // Pattern 15: very shallow curve (same as 6)
-    {
-        let sum = at!(c - xs4 - 1)
-            + at!(c - xs3 - 1)
-            + at!(c - xs2 - 1)
-            + at!(c - xs)
-            + at!(c)
-            + at!(c + xs)
-            + at!(c + xs2 + 1)
-            + at!(c + xs3 + 1)
-            + at!(c + xs4 + 1);
-        retval += sum * sum;
-    }
+    retval += q6;
 
     // Pattern 16: very shallow curve other direction (same as 5)
-    {
-        let sum = at!(c - xs4 + 1)
-            + at!(c - xs3 + 1)
-            + at!(c - xs2 + 1)
-            + at!(c - xs)
-            + at!(c)
-            + at!(c + xs)
-            + at!(c + xs2 - 1)
-            + at!(c + xs3 - 1)
-            + at!(c + xs4 - 1);
-        retval += sum * sum;
-    }
+    retval += q5;
 
     retval
 }
@@ -800,125 +712,109 @@ fn malta_unit_interior(data: &[f32], center: usize, stride: usize) -> f32 {
 /// Caller must ensure the pixel is at least 4 pixels from all borders.
 #[inline]
 fn malta_unit_lf_interior(data: &[f32], center: usize, stride: usize) -> f32 {
-    let xs = stride;
-    let xs2 = xs + xs;
-    let xs3 = xs2 + xs;
-    let xs4 = xs3 + xs;
+    let rows = MaltaRows9::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4)
-    let reach = xs4 + 4;
-    assert!(center >= reach && center + reach < data.len());
-
-    macro_rules! at {
-        ($off:expr) => {
-            data_at(data, ($off) as usize)
+    macro_rules! atrow {
+        ($dy:expr, $dx:expr) => {
+            rows.rows[$dy][$dx]
         };
     }
 
-    let c = center;
     let mut retval = 0.0f32;
 
     // Pattern 1: x grows, y constant (sparse horizontal)
     {
-        let sum = at!(c - 4) + at!(c - 2) + at!(c) + at!(c + 2) + at!(c + 4);
+        let sum = atrow!(4, 0) + atrow!(4, 2) + atrow!(4, 4) + atrow!(4, 6) + atrow!(4, 8);
         retval += sum * sum;
     }
 
     // Pattern 2: y grows, x constant (sparse vertical)
     {
-        let sum = at!(c - xs4) + at!(c - xs2) + at!(c) + at!(c + xs2) + at!(c + xs4);
+        let sum = atrow!(0, 4) + atrow!(2, 4) + atrow!(4, 4) + atrow!(6, 4) + atrow!(8, 4);
         retval += sum * sum;
     }
 
     // Pattern 3: both grow (diagonal)
     {
-        let sum =
-            at!(c - xs3 - 3) + at!(c - xs2 - 2) + at!(c) + at!(c + xs2 + 2) + at!(c + xs3 + 3);
+        let sum = atrow!(1, 1) + atrow!(2, 2) + atrow!(4, 4) + atrow!(6, 6) + atrow!(7, 7);
         retval += sum * sum;
     }
 
     // Pattern 4: y grows, x shrinks
     {
-        let sum =
-            at!(c - xs3 + 3) + at!(c - xs2 + 2) + at!(c) + at!(c + xs2 - 2) + at!(c + xs3 - 3);
+        let sum = atrow!(1, 7) + atrow!(2, 6) + atrow!(4, 4) + atrow!(6, 2) + atrow!(7, 1);
         retval += sum * sum;
     }
 
     // Pattern 5: y grows, x shifts 1 to -1
     {
-        let sum =
-            at!(c - xs4 + 1) + at!(c - xs2 + 1) + at!(c) + at!(c + xs2 - 1) + at!(c + xs4 - 1);
+        let sum = atrow!(0, 5) + atrow!(2, 5) + atrow!(4, 4) + atrow!(6, 3) + atrow!(8, 3);
         retval += sum * sum;
     }
 
     // Pattern 6: y grows, x shifts -1 to 1
     {
-        let sum =
-            at!(c - xs4 - 1) + at!(c - xs2 - 1) + at!(c) + at!(c + xs2 + 1) + at!(c + xs4 + 1);
+        let sum = atrow!(0, 3) + atrow!(2, 3) + atrow!(4, 4) + atrow!(6, 5) + atrow!(8, 5);
         retval += sum * sum;
     }
 
     // Pattern 7: x grows, y shifts -1 to 1
     {
-        let sum = at!(c - 4 - xs) + at!(c - 2 - xs) + at!(c) + at!(c + 2 + xs) + at!(c + 4 + xs);
+        let sum = atrow!(3, 0) + atrow!(3, 2) + atrow!(4, 4) + atrow!(5, 6) + atrow!(5, 8);
         retval += sum * sum;
     }
 
     // Pattern 8: x grows, y shifts 1 to -1
     {
-        let sum = at!(c - 4 + xs) + at!(c - 2 + xs) + at!(c) + at!(c + 2 - xs) + at!(c + 4 - xs);
+        let sum = atrow!(5, 0) + atrow!(5, 2) + atrow!(4, 4) + atrow!(3, 6) + atrow!(3, 8);
         retval += sum * sum;
     }
 
     // Pattern 9: steep slope
     {
-        let sum =
-            at!(c - xs3 - 2) + at!(c - xs2 - 1) + at!(c) + at!(c + xs2 + 1) + at!(c + xs3 + 2);
+        let sum = atrow!(1, 2) + atrow!(2, 3) + atrow!(4, 4) + atrow!(6, 5) + atrow!(7, 6);
         retval += sum * sum;
     }
 
     // Pattern 10: steep slope other way
     {
-        let sum =
-            at!(c - xs3 + 2) + at!(c - xs2 + 1) + at!(c) + at!(c + xs2 - 1) + at!(c + xs3 - 2);
+        let sum = atrow!(1, 6) + atrow!(2, 5) + atrow!(4, 4) + atrow!(6, 3) + atrow!(7, 2);
         retval += sum * sum;
     }
 
     // Pattern 11: shallow slope
     {
-        let sum = at!(c - xs2 - 3) + at!(c - xs - 2) + at!(c) + at!(c + xs + 2) + at!(c + xs2 + 3);
+        let sum = atrow!(2, 1) + atrow!(3, 2) + atrow!(4, 4) + atrow!(5, 6) + atrow!(6, 7);
         retval += sum * sum;
     }
 
     // Pattern 12: shallow slope other way
     {
-        let sum = at!(c - xs2 + 3) + at!(c - xs + 2) + at!(c) + at!(c + xs - 2) + at!(c + xs2 - 3);
+        let sum = atrow!(2, 7) + atrow!(3, 6) + atrow!(4, 4) + atrow!(5, 2) + atrow!(6, 1);
         retval += sum * sum;
     }
 
     // Pattern 13: curved path
     {
-        let sum = at!(c - 4 + xs2) + at!(c - 2 + xs) + at!(c) + at!(c + 2 - xs) + at!(c + 4 - xs2);
+        let sum = atrow!(6, 0) + atrow!(5, 2) + atrow!(4, 4) + atrow!(3, 6) + atrow!(2, 8);
         retval += sum * sum;
     }
 
     // Pattern 14: curved other direction
     {
-        let sum = at!(c - 4 - xs2) + at!(c - 2 - xs) + at!(c) + at!(c + 2 + xs) + at!(c + 4 + xs2);
+        let sum = atrow!(2, 0) + atrow!(3, 2) + atrow!(4, 4) + atrow!(5, 6) + atrow!(6, 8);
         retval += sum * sum;
     }
 
     // Pattern 15: vertical with shift
     {
-        let sum =
-            at!(c - xs4 - 2) + at!(c - xs2 - 1) + at!(c) + at!(c + xs2 + 1) + at!(c + xs4 + 2);
+        let sum = atrow!(0, 2) + atrow!(2, 3) + atrow!(4, 4) + atrow!(6, 5) + atrow!(8, 6);
         retval += sum * sum;
     }
 
     // Pattern 16: vertical other shift
     {
-        let sum =
-            at!(c - xs4 + 2) + at!(c - xs2 + 1) + at!(c) + at!(c + xs2 - 1) + at!(c + xs4 - 2);
+        let sum = atrow!(0, 6) + atrow!(2, 5) + atrow!(4, 4) + atrow!(6, 3) + atrow!(8, 2);
         retval += sum * sum;
     }
 
@@ -944,21 +840,12 @@ fn malta_unit_interior_8x_v3(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4), plus 7 for 8-wide SIMD
-    // Most negative offset: -(4*stride + 4), most positive end: +(4*stride + 4) + 8
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -967,194 +854,162 @@ fn malta_unit_interior_8x_v3(
     // Patterns 1-12: identical between libjxl and google/butteraugli
     // Pattern 1: horizontal
     {
-        let s = ld!(-4) + ld!(-3) + ld!(-2) + ld!(-1) + ld!(0) + ld!(1) + ld!(2) + ld!(3) + ld!(4);
+        let s = ldrow!(4, 0)
+            + ldrow!(4, 1)
+            + ldrow!(4, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(4, 6)
+            + ldrow!(4, 7)
+            + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: vertical
     {
-        let s = ld!(-xs4)
-            + ld!(-xs3)
-            + ld!(-xs2)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2)
-            + ld!(xs3)
-            + ld!(xs4);
+        let s = ldrow!(0, 4)
+            + ldrow!(1, 4)
+            + ldrow!(2, 4)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 4)
+            + ldrow!(7, 4)
+            + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal \
     {
-        let s = ld!(-xs3 - 3)
-            + ld!(-xs2 - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 2)
-            + ld!(xs3 + 3);
+        let s = ldrow!(1, 1)
+            + ldrow!(2, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 6)
+            + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: diagonal /
     {
-        let s = ld!(-xs3 + 3)
-            + ld!(-xs2 + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 2)
-            + ld!(xs3 - 3);
+        let s = ldrow!(1, 7)
+            + ldrow!(2, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 2)
+            + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    let q5 = {
+        let s = ldrow!(0, 5)
+            + ldrow!(1, 5)
+            + ldrow!(2, 5)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 3)
+            + ldrow!(7, 3)
+            + ldrow!(8, 3);
+        s * s
+    };
+    r += q5;
     // Pattern 6
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    let q6 = {
+        let s = ldrow!(0, 3)
+            + ldrow!(1, 3)
+            + ldrow!(2, 3)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 5)
+            + ldrow!(7, 5)
+            + ldrow!(8, 5);
+        s * s
+    };
+    r += q6;
     // Pattern 7
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    let q7 = {
+        let s = ldrow!(3, 0)
+            + ldrow!(3, 1)
+            + ldrow!(3, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(5, 6)
+            + ldrow!(5, 7)
+            + ldrow!(5, 8);
+        s * s
+    };
+    r += q7;
     // Pattern 8
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    let q8 = {
+        let s = ldrow!(5, 0)
+            + ldrow!(5, 1)
+            + ldrow!(5, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(3, 6)
+            + ldrow!(3, 7)
+            + ldrow!(3, 8);
+        s * s
+    };
+    r += q8;
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2)
-            + ld!(-xs2 - 1)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 2);
+        let s = ldrow!(1, 2)
+            + ldrow!(2, 3)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 5)
+            + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2)
-            + ld!(-xs2 + 1)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 2);
+        let s = ldrow!(1, 6)
+            + ldrow!(2, 5)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 3)
+            + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3)
-            + ld!(-xs - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs + 2)
-            + ld!(xs2 + 3);
+        let s = ldrow!(2, 1)
+            + ldrow!(3, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(5, 6)
+            + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3)
-            + ld!(-xs + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs - 2)
-            + ld!(xs2 - 3);
+        let s = ldrow!(2, 7)
+            + ldrow!(3, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(5, 2)
+            + ldrow!(6, 1);
         r += s * s;
     }
 
     // Patterns 13-16: duplicates of 8,7,6,5
     // Pattern 13 (same offsets as 8)
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    r += q8;
     // Pattern 14 (same offsets as 7)
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    r += q7;
     // Pattern 15 (same offsets as 6)
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    r += q6;
     // Pattern 16 (same offsets as 5)
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    r += q5;
 
     r
 }
@@ -1170,20 +1025,12 @@ fn malta_unit_lf_interior_8x_v3(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4), plus 7 for 8-wide SIMD
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -1191,82 +1038,82 @@ fn malta_unit_lf_interior_8x_v3(
 
     // Pattern 1: sparse horizontal
     {
-        let s = ld!(-4) + ld!(-2) + ld!(0) + ld!(2) + ld!(4);
+        let s = ldrow!(4, 0) + ldrow!(4, 2) + ldrow!(4, 4) + ldrow!(4, 6) + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: sparse vertical
     {
-        let s = ld!(-xs4) + ld!(-xs2) + ld!(0) + ld!(xs2) + ld!(xs4);
+        let s = ldrow!(0, 4) + ldrow!(2, 4) + ldrow!(4, 4) + ldrow!(6, 4) + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal
     {
-        let s = ld!(-xs3 - 3) + ld!(-xs2 - 2) + ld!(0) + ld!(xs2 + 2) + ld!(xs3 + 3);
+        let s = ldrow!(1, 1) + ldrow!(2, 2) + ldrow!(4, 4) + ldrow!(6, 6) + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: anti-diagonal
     {
-        let s = ld!(-xs3 + 3) + ld!(-xs2 + 2) + ld!(0) + ld!(xs2 - 2) + ld!(xs3 - 3);
+        let s = ldrow!(1, 7) + ldrow!(2, 6) + ldrow!(4, 4) + ldrow!(6, 2) + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
     {
-        let s = ld!(-xs4 + 1) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 1);
+        let s = ldrow!(0, 5) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 3);
         r += s * s;
     }
     // Pattern 6
     {
-        let s = ld!(-xs4 - 1) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 1);
+        let s = ldrow!(0, 3) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 5);
         r += s * s;
     }
     // Pattern 7
     {
-        let s = ld!(-4 - xs) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs);
+        let s = ldrow!(3, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(5, 8);
         r += s * s;
     }
     // Pattern 8
     {
-        let s = ld!(-4 + xs) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs);
+        let s = ldrow!(5, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(3, 8);
         r += s * s;
     }
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs3 + 2);
+        let s = ldrow!(1, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs3 - 2);
+        let s = ldrow!(1, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3) + ld!(-xs - 2) + ld!(0) + ld!(xs + 2) + ld!(xs2 + 3);
+        let s = ldrow!(2, 1) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3) + ld!(-xs + 2) + ld!(0) + ld!(xs - 2) + ld!(xs2 - 3);
+        let s = ldrow!(2, 7) + ldrow!(3, 6) + ldrow!(4, 4) + ldrow!(5, 2) + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13
     {
-        let s = ld!(-4 + xs2) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs2);
+        let s = ldrow!(6, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(2, 8);
         r += s * s;
     }
     // Pattern 14
     {
-        let s = ld!(-4 - xs2) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs2);
+        let s = ldrow!(2, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 8);
         r += s * s;
     }
     // Pattern 15
     {
-        let s = ld!(-xs4 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 2);
+        let s = ldrow!(0, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 6);
         r += s * s;
     }
     // Pattern 16
     {
-        let s = ld!(-xs4 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 2);
+        let s = ldrow!(0, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 2);
         r += s * s;
     }
 
@@ -1300,7 +1147,7 @@ pub fn malta_unit_lf(data: &ImageF, x: usize, y: usize) -> f32 {
 /// with asymmetric weighting to penalize artifacts differently than blur.
 ///
 /// Uses SIMD dispatch: on AVX2+ CPUs, processes 8 interior pixels simultaneously.
-#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn malta_diff_map(
     lum0: &ImageF,
     lum1: &ImageF,
@@ -1570,21 +1417,12 @@ fn malta_unit_interior_16x_v4(
 ) -> magetypes::simd::v4::f32x16 {
     use magetypes::simd::v4::f32x16;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows24::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4), plus 15 for 16-wide SIMD
-    // Most negative offset: -(4*stride + 4), most positive end: +(4*stride + 4) + 16
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 16 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x16::load(token, load_16(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x16::load(token, (&row[$dx..$dx + 16]).try_into().unwrap())
         }};
     }
 
@@ -1593,194 +1431,162 @@ fn malta_unit_interior_16x_v4(
     // Patterns 1-12: identical between libjxl and google/butteraugli
     // Pattern 1: horizontal
     {
-        let s = ld!(-4) + ld!(-3) + ld!(-2) + ld!(-1) + ld!(0) + ld!(1) + ld!(2) + ld!(3) + ld!(4);
+        let s = ldrow!(4, 0)
+            + ldrow!(4, 1)
+            + ldrow!(4, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(4, 6)
+            + ldrow!(4, 7)
+            + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: vertical
     {
-        let s = ld!(-xs4)
-            + ld!(-xs3)
-            + ld!(-xs2)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2)
-            + ld!(xs3)
-            + ld!(xs4);
+        let s = ldrow!(0, 4)
+            + ldrow!(1, 4)
+            + ldrow!(2, 4)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 4)
+            + ldrow!(7, 4)
+            + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal \
     {
-        let s = ld!(-xs3 - 3)
-            + ld!(-xs2 - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 2)
-            + ld!(xs3 + 3);
+        let s = ldrow!(1, 1)
+            + ldrow!(2, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 6)
+            + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: diagonal /
     {
-        let s = ld!(-xs3 + 3)
-            + ld!(-xs2 + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 2)
-            + ld!(xs3 - 3);
+        let s = ldrow!(1, 7)
+            + ldrow!(2, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 2)
+            + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    let q5 = {
+        let s = ldrow!(0, 5)
+            + ldrow!(1, 5)
+            + ldrow!(2, 5)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 3)
+            + ldrow!(7, 3)
+            + ldrow!(8, 3);
+        s * s
+    };
+    r += q5;
     // Pattern 6
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    let q6 = {
+        let s = ldrow!(0, 3)
+            + ldrow!(1, 3)
+            + ldrow!(2, 3)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 5)
+            + ldrow!(7, 5)
+            + ldrow!(8, 5);
+        s * s
+    };
+    r += q6;
     // Pattern 7
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    let q7 = {
+        let s = ldrow!(3, 0)
+            + ldrow!(3, 1)
+            + ldrow!(3, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(5, 6)
+            + ldrow!(5, 7)
+            + ldrow!(5, 8);
+        s * s
+    };
+    r += q7;
     // Pattern 8
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    let q8 = {
+        let s = ldrow!(5, 0)
+            + ldrow!(5, 1)
+            + ldrow!(5, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(3, 6)
+            + ldrow!(3, 7)
+            + ldrow!(3, 8);
+        s * s
+    };
+    r += q8;
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2)
-            + ld!(-xs2 - 1)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 2);
+        let s = ldrow!(1, 2)
+            + ldrow!(2, 3)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 5)
+            + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2)
-            + ld!(-xs2 + 1)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 2);
+        let s = ldrow!(1, 6)
+            + ldrow!(2, 5)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 3)
+            + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3)
-            + ld!(-xs - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs + 2)
-            + ld!(xs2 + 3);
+        let s = ldrow!(2, 1)
+            + ldrow!(3, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(5, 6)
+            + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3)
-            + ld!(-xs + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs - 2)
-            + ld!(xs2 - 3);
+        let s = ldrow!(2, 7)
+            + ldrow!(3, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(5, 2)
+            + ldrow!(6, 1);
         r += s * s;
     }
 
     // Patterns 13-16: duplicates of 8,7,6,5
     // Pattern 13 (same offsets as 8)
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    r += q8;
     // Pattern 14 (same offsets as 7)
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    r += q7;
     // Pattern 15 (same offsets as 6)
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    r += q6;
     // Pattern 16 (same offsets as 5)
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    r += q5;
 
     r
 }
@@ -1796,20 +1602,12 @@ fn malta_unit_lf_interior_16x_v4(
 ) -> magetypes::simd::v4::f32x16 {
     use magetypes::simd::v4::f32x16;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows24::load(data, center, stride);
 
-    // Pre-validate full access range: center ± (4*stride + 4), plus 15 for 16-wide SIMD
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 16 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x16::load(token, load_16(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x16::load(token, (&row[$dx..$dx + 16]).try_into().unwrap())
         }};
     }
 
@@ -1817,82 +1615,82 @@ fn malta_unit_lf_interior_16x_v4(
 
     // Pattern 1: sparse horizontal
     {
-        let s = ld!(-4) + ld!(-2) + ld!(0) + ld!(2) + ld!(4);
+        let s = ldrow!(4, 0) + ldrow!(4, 2) + ldrow!(4, 4) + ldrow!(4, 6) + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: sparse vertical
     {
-        let s = ld!(-xs4) + ld!(-xs2) + ld!(0) + ld!(xs2) + ld!(xs4);
+        let s = ldrow!(0, 4) + ldrow!(2, 4) + ldrow!(4, 4) + ldrow!(6, 4) + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal
     {
-        let s = ld!(-xs3 - 3) + ld!(-xs2 - 2) + ld!(0) + ld!(xs2 + 2) + ld!(xs3 + 3);
+        let s = ldrow!(1, 1) + ldrow!(2, 2) + ldrow!(4, 4) + ldrow!(6, 6) + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: anti-diagonal
     {
-        let s = ld!(-xs3 + 3) + ld!(-xs2 + 2) + ld!(0) + ld!(xs2 - 2) + ld!(xs3 - 3);
+        let s = ldrow!(1, 7) + ldrow!(2, 6) + ldrow!(4, 4) + ldrow!(6, 2) + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
     {
-        let s = ld!(-xs4 + 1) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 1);
+        let s = ldrow!(0, 5) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 3);
         r += s * s;
     }
     // Pattern 6
     {
-        let s = ld!(-xs4 - 1) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 1);
+        let s = ldrow!(0, 3) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 5);
         r += s * s;
     }
     // Pattern 7
     {
-        let s = ld!(-4 - xs) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs);
+        let s = ldrow!(3, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(5, 8);
         r += s * s;
     }
     // Pattern 8
     {
-        let s = ld!(-4 + xs) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs);
+        let s = ldrow!(5, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(3, 8);
         r += s * s;
     }
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs3 + 2);
+        let s = ldrow!(1, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs3 - 2);
+        let s = ldrow!(1, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3) + ld!(-xs - 2) + ld!(0) + ld!(xs + 2) + ld!(xs2 + 3);
+        let s = ldrow!(2, 1) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3) + ld!(-xs + 2) + ld!(0) + ld!(xs - 2) + ld!(xs2 - 3);
+        let s = ldrow!(2, 7) + ldrow!(3, 6) + ldrow!(4, 4) + ldrow!(5, 2) + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13
     {
-        let s = ld!(-4 + xs2) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs2);
+        let s = ldrow!(6, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(2, 8);
         r += s * s;
     }
     // Pattern 14
     {
-        let s = ld!(-4 - xs2) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs2);
+        let s = ldrow!(2, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 8);
         r += s * s;
     }
     // Pattern 15
     {
-        let s = ld!(-xs4 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 2);
+        let s = ldrow!(0, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 6);
         r += s * s;
     }
     // Pattern 16
     {
-        let s = ld!(-xs4 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 2);
+        let s = ldrow!(0, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 2);
         r += s * s;
     }
 
@@ -1960,19 +1758,12 @@ fn malta_unit_interior_8x_neon(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -1980,192 +1771,160 @@ fn malta_unit_interior_8x_neon(
 
     // Pattern 1: horizontal
     {
-        let s = ld!(-4) + ld!(-3) + ld!(-2) + ld!(-1) + ld!(0) + ld!(1) + ld!(2) + ld!(3) + ld!(4);
+        let s = ldrow!(4, 0)
+            + ldrow!(4, 1)
+            + ldrow!(4, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(4, 6)
+            + ldrow!(4, 7)
+            + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: vertical
     {
-        let s = ld!(-xs4)
-            + ld!(-xs3)
-            + ld!(-xs2)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2)
-            + ld!(xs3)
-            + ld!(xs4);
+        let s = ldrow!(0, 4)
+            + ldrow!(1, 4)
+            + ldrow!(2, 4)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 4)
+            + ldrow!(7, 4)
+            + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal \
     {
-        let s = ld!(-xs3 - 3)
-            + ld!(-xs2 - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 2)
-            + ld!(xs3 + 3);
+        let s = ldrow!(1, 1)
+            + ldrow!(2, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 6)
+            + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: diagonal /
     {
-        let s = ld!(-xs3 + 3)
-            + ld!(-xs2 + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 2)
-            + ld!(xs3 - 3);
+        let s = ldrow!(1, 7)
+            + ldrow!(2, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 2)
+            + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    let q5 = {
+        let s = ldrow!(0, 5)
+            + ldrow!(1, 5)
+            + ldrow!(2, 5)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 3)
+            + ldrow!(7, 3)
+            + ldrow!(8, 3);
+        s * s
+    };
+    r += q5;
     // Pattern 6
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    let q6 = {
+        let s = ldrow!(0, 3)
+            + ldrow!(1, 3)
+            + ldrow!(2, 3)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 5)
+            + ldrow!(7, 5)
+            + ldrow!(8, 5);
+        s * s
+    };
+    r += q6;
     // Pattern 7
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    let q7 = {
+        let s = ldrow!(3, 0)
+            + ldrow!(3, 1)
+            + ldrow!(3, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(5, 6)
+            + ldrow!(5, 7)
+            + ldrow!(5, 8);
+        s * s
+    };
+    r += q7;
     // Pattern 8
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    let q8 = {
+        let s = ldrow!(5, 0)
+            + ldrow!(5, 1)
+            + ldrow!(5, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(3, 6)
+            + ldrow!(3, 7)
+            + ldrow!(3, 8);
+        s * s
+    };
+    r += q8;
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2)
-            + ld!(-xs2 - 1)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 2);
+        let s = ldrow!(1, 2)
+            + ldrow!(2, 3)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 5)
+            + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2)
-            + ld!(-xs2 + 1)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 2);
+        let s = ldrow!(1, 6)
+            + ldrow!(2, 5)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 3)
+            + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3)
-            + ld!(-xs - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs + 2)
-            + ld!(xs2 + 3);
+        let s = ldrow!(2, 1)
+            + ldrow!(3, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(5, 6)
+            + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3)
-            + ld!(-xs + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs - 2)
-            + ld!(xs2 - 3);
+        let s = ldrow!(2, 7)
+            + ldrow!(3, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(5, 2)
+            + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13 (same offsets as 8)
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    r += q8;
     // Pattern 14 (same offsets as 7)
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    r += q7;
     // Pattern 15 (same offsets as 6)
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    r += q6;
     // Pattern 16 (same offsets as 5)
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    r += q5;
 
     r
 }
@@ -2181,19 +1940,12 @@ fn malta_unit_lf_interior_8x_neon(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -2201,82 +1953,82 @@ fn malta_unit_lf_interior_8x_neon(
 
     // Pattern 1: sparse horizontal
     {
-        let s = ld!(-4) + ld!(-2) + ld!(0) + ld!(2) + ld!(4);
+        let s = ldrow!(4, 0) + ldrow!(4, 2) + ldrow!(4, 4) + ldrow!(4, 6) + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: sparse vertical
     {
-        let s = ld!(-xs4) + ld!(-xs2) + ld!(0) + ld!(xs2) + ld!(xs4);
+        let s = ldrow!(0, 4) + ldrow!(2, 4) + ldrow!(4, 4) + ldrow!(6, 4) + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal
     {
-        let s = ld!(-xs3 - 3) + ld!(-xs2 - 2) + ld!(0) + ld!(xs2 + 2) + ld!(xs3 + 3);
+        let s = ldrow!(1, 1) + ldrow!(2, 2) + ldrow!(4, 4) + ldrow!(6, 6) + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: anti-diagonal
     {
-        let s = ld!(-xs3 + 3) + ld!(-xs2 + 2) + ld!(0) + ld!(xs2 - 2) + ld!(xs3 - 3);
+        let s = ldrow!(1, 7) + ldrow!(2, 6) + ldrow!(4, 4) + ldrow!(6, 2) + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
     {
-        let s = ld!(-xs4 + 1) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 1);
+        let s = ldrow!(0, 5) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 3);
         r += s * s;
     }
     // Pattern 6
     {
-        let s = ld!(-xs4 - 1) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 1);
+        let s = ldrow!(0, 3) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 5);
         r += s * s;
     }
     // Pattern 7
     {
-        let s = ld!(-4 - xs) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs);
+        let s = ldrow!(3, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(5, 8);
         r += s * s;
     }
     // Pattern 8
     {
-        let s = ld!(-4 + xs) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs);
+        let s = ldrow!(5, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(3, 8);
         r += s * s;
     }
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs3 + 2);
+        let s = ldrow!(1, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs3 - 2);
+        let s = ldrow!(1, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3) + ld!(-xs - 2) + ld!(0) + ld!(xs + 2) + ld!(xs2 + 3);
+        let s = ldrow!(2, 1) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3) + ld!(-xs + 2) + ld!(0) + ld!(xs - 2) + ld!(xs2 - 3);
+        let s = ldrow!(2, 7) + ldrow!(3, 6) + ldrow!(4, 4) + ldrow!(5, 2) + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13
     {
-        let s = ld!(-4 + xs2) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs2);
+        let s = ldrow!(6, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(2, 8);
         r += s * s;
     }
     // Pattern 14
     {
-        let s = ld!(-4 - xs2) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs2);
+        let s = ldrow!(2, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 8);
         r += s * s;
     }
     // Pattern 15
     {
-        let s = ld!(-xs4 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 2);
+        let s = ldrow!(0, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 6);
         r += s * s;
     }
     // Pattern 16
     {
-        let s = ld!(-xs4 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 2);
+        let s = ldrow!(0, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 2);
         r += s * s;
     }
 
@@ -2344,19 +2096,12 @@ fn malta_unit_interior_8x_wasm128(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -2364,192 +2109,160 @@ fn malta_unit_interior_8x_wasm128(
 
     // Pattern 1: horizontal
     {
-        let s = ld!(-4) + ld!(-3) + ld!(-2) + ld!(-1) + ld!(0) + ld!(1) + ld!(2) + ld!(3) + ld!(4);
+        let s = ldrow!(4, 0)
+            + ldrow!(4, 1)
+            + ldrow!(4, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(4, 6)
+            + ldrow!(4, 7)
+            + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: vertical
     {
-        let s = ld!(-xs4)
-            + ld!(-xs3)
-            + ld!(-xs2)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2)
-            + ld!(xs3)
-            + ld!(xs4);
+        let s = ldrow!(0, 4)
+            + ldrow!(1, 4)
+            + ldrow!(2, 4)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 4)
+            + ldrow!(7, 4)
+            + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal \
     {
-        let s = ld!(-xs3 - 3)
-            + ld!(-xs2 - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 2)
-            + ld!(xs3 + 3);
+        let s = ldrow!(1, 1)
+            + ldrow!(2, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 6)
+            + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: diagonal /
     {
-        let s = ld!(-xs3 + 3)
-            + ld!(-xs2 + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 2)
-            + ld!(xs3 - 3);
+        let s = ldrow!(1, 7)
+            + ldrow!(2, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 2)
+            + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    let q5 = {
+        let s = ldrow!(0, 5)
+            + ldrow!(1, 5)
+            + ldrow!(2, 5)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 3)
+            + ldrow!(7, 3)
+            + ldrow!(8, 3);
+        s * s
+    };
+    r += q5;
     // Pattern 6
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    let q6 = {
+        let s = ldrow!(0, 3)
+            + ldrow!(1, 3)
+            + ldrow!(2, 3)
+            + ldrow!(3, 4)
+            + ldrow!(4, 4)
+            + ldrow!(5, 4)
+            + ldrow!(6, 5)
+            + ldrow!(7, 5)
+            + ldrow!(8, 5);
+        s * s
+    };
+    r += q6;
     // Pattern 7
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    let q7 = {
+        let s = ldrow!(3, 0)
+            + ldrow!(3, 1)
+            + ldrow!(3, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(5, 6)
+            + ldrow!(5, 7)
+            + ldrow!(5, 8);
+        s * s
+    };
+    r += q7;
     // Pattern 8
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    let q8 = {
+        let s = ldrow!(5, 0)
+            + ldrow!(5, 1)
+            + ldrow!(5, 2)
+            + ldrow!(4, 3)
+            + ldrow!(4, 4)
+            + ldrow!(4, 5)
+            + ldrow!(3, 6)
+            + ldrow!(3, 7)
+            + ldrow!(3, 8);
+        s * s
+    };
+    r += q8;
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2)
-            + ld!(-xs2 - 1)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 2);
+        let s = ldrow!(1, 2)
+            + ldrow!(2, 3)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(6, 5)
+            + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2)
-            + ld!(-xs2 + 1)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 2);
+        let s = ldrow!(1, 6)
+            + ldrow!(2, 5)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(6, 3)
+            + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3)
-            + ld!(-xs - 2)
-            + ld!(-xs - 1)
-            + ld!(0)
-            + ld!(xs + 1)
-            + ld!(xs + 2)
-            + ld!(xs2 + 3);
+        let s = ldrow!(2, 1)
+            + ldrow!(3, 2)
+            + ldrow!(3, 3)
+            + ldrow!(4, 4)
+            + ldrow!(5, 5)
+            + ldrow!(5, 6)
+            + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3)
-            + ld!(-xs + 2)
-            + ld!(-xs + 1)
-            + ld!(0)
-            + ld!(xs - 1)
-            + ld!(xs - 2)
-            + ld!(xs2 - 3);
+        let s = ldrow!(2, 7)
+            + ldrow!(3, 6)
+            + ldrow!(3, 5)
+            + ldrow!(4, 4)
+            + ldrow!(5, 3)
+            + ldrow!(5, 2)
+            + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13 (same offsets as 8)
-    {
-        let s = ld!(-4 + xs)
-            + ld!(-3 + xs)
-            + ld!(-2 + xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 - xs)
-            + ld!(3 - xs)
-            + ld!(4 - xs);
-        r += s * s;
-    }
+    r += q8;
     // Pattern 14 (same offsets as 7)
-    {
-        let s = ld!(-4 - xs)
-            + ld!(-3 - xs)
-            + ld!(-2 - xs)
-            + ld!(-1)
-            + ld!(0)
-            + ld!(1)
-            + ld!(2 + xs)
-            + ld!(3 + xs)
-            + ld!(4 + xs);
-        r += s * s;
-    }
+    r += q7;
     // Pattern 15 (same offsets as 6)
-    {
-        let s = ld!(-xs4 - 1)
-            + ld!(-xs3 - 1)
-            + ld!(-xs2 - 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 + 1)
-            + ld!(xs3 + 1)
-            + ld!(xs4 + 1);
-        r += s * s;
-    }
+    r += q6;
     // Pattern 16 (same offsets as 5)
-    {
-        let s = ld!(-xs4 + 1)
-            + ld!(-xs3 + 1)
-            + ld!(-xs2 + 1)
-            + ld!(-xs)
-            + ld!(0)
-            + ld!(xs)
-            + ld!(xs2 - 1)
-            + ld!(xs3 - 1)
-            + ld!(xs4 - 1);
-        r += s * s;
-    }
+    r += q5;
 
     r
 }
@@ -2565,19 +2278,12 @@ fn malta_unit_lf_interior_8x_wasm128(
 ) -> magetypes::simd::f32x8 {
     use magetypes::simd::f32x8;
 
-    let xs = stride as isize;
-    let xs2 = xs * 2;
-    let xs3 = xs * 3;
-    let xs4 = xs * 4;
+    let rows = MaltaRows16::load(data, center, stride);
 
-    let reach = 4 * stride + 4;
-    assert!(center >= reach && center + reach + 8 <= data.len());
-
-    macro_rules! ld {
-        ($off:expr) => {{
-            let o: isize = $off;
-            let start = (center as isize + o) as usize;
-            f32x8::load(token, load_8(data, start))
+    macro_rules! ldrow {
+        ($dy:expr, $dx:expr) => {{
+            let row = rows.rows[$dy];
+            f32x8::load(token, (&row[$dx..$dx + 8]).try_into().unwrap())
         }};
     }
 
@@ -2585,82 +2291,82 @@ fn malta_unit_lf_interior_8x_wasm128(
 
     // Pattern 1: sparse horizontal
     {
-        let s = ld!(-4) + ld!(-2) + ld!(0) + ld!(2) + ld!(4);
+        let s = ldrow!(4, 0) + ldrow!(4, 2) + ldrow!(4, 4) + ldrow!(4, 6) + ldrow!(4, 8);
         r += s * s;
     }
     // Pattern 2: sparse vertical
     {
-        let s = ld!(-xs4) + ld!(-xs2) + ld!(0) + ld!(xs2) + ld!(xs4);
+        let s = ldrow!(0, 4) + ldrow!(2, 4) + ldrow!(4, 4) + ldrow!(6, 4) + ldrow!(8, 4);
         r += s * s;
     }
     // Pattern 3: diagonal
     {
-        let s = ld!(-xs3 - 3) + ld!(-xs2 - 2) + ld!(0) + ld!(xs2 + 2) + ld!(xs3 + 3);
+        let s = ldrow!(1, 1) + ldrow!(2, 2) + ldrow!(4, 4) + ldrow!(6, 6) + ldrow!(7, 7);
         r += s * s;
     }
     // Pattern 4: anti-diagonal
     {
-        let s = ld!(-xs3 + 3) + ld!(-xs2 + 2) + ld!(0) + ld!(xs2 - 2) + ld!(xs3 - 3);
+        let s = ldrow!(1, 7) + ldrow!(2, 6) + ldrow!(4, 4) + ldrow!(6, 2) + ldrow!(7, 1);
         r += s * s;
     }
     // Pattern 5
     {
-        let s = ld!(-xs4 + 1) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 1);
+        let s = ldrow!(0, 5) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 3);
         r += s * s;
     }
     // Pattern 6
     {
-        let s = ld!(-xs4 - 1) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 1);
+        let s = ldrow!(0, 3) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 5);
         r += s * s;
     }
     // Pattern 7
     {
-        let s = ld!(-4 - xs) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs);
+        let s = ldrow!(3, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(5, 8);
         r += s * s;
     }
     // Pattern 8
     {
-        let s = ld!(-4 + xs) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs);
+        let s = ldrow!(5, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(3, 8);
         r += s * s;
     }
     // Pattern 9
     {
-        let s = ld!(-xs3 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs3 + 2);
+        let s = ldrow!(1, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(7, 6);
         r += s * s;
     }
     // Pattern 10
     {
-        let s = ld!(-xs3 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs3 - 2);
+        let s = ldrow!(1, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(7, 2);
         r += s * s;
     }
     // Pattern 11
     {
-        let s = ld!(-xs2 - 3) + ld!(-xs - 2) + ld!(0) + ld!(xs + 2) + ld!(xs2 + 3);
+        let s = ldrow!(2, 1) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 7);
         r += s * s;
     }
     // Pattern 12
     {
-        let s = ld!(-xs2 + 3) + ld!(-xs + 2) + ld!(0) + ld!(xs - 2) + ld!(xs2 - 3);
+        let s = ldrow!(2, 7) + ldrow!(3, 6) + ldrow!(4, 4) + ldrow!(5, 2) + ldrow!(6, 1);
         r += s * s;
     }
     // Pattern 13
     {
-        let s = ld!(-4 + xs2) + ld!(-2 + xs) + ld!(0) + ld!(2 - xs) + ld!(4 - xs2);
+        let s = ldrow!(6, 0) + ldrow!(5, 2) + ldrow!(4, 4) + ldrow!(3, 6) + ldrow!(2, 8);
         r += s * s;
     }
     // Pattern 14
     {
-        let s = ld!(-4 - xs2) + ld!(-2 - xs) + ld!(0) + ld!(2 + xs) + ld!(4 + xs2);
+        let s = ldrow!(2, 0) + ldrow!(3, 2) + ldrow!(4, 4) + ldrow!(5, 6) + ldrow!(6, 8);
         r += s * s;
     }
     // Pattern 15
     {
-        let s = ld!(-xs4 - 2) + ld!(-xs2 - 1) + ld!(0) + ld!(xs2 + 1) + ld!(xs4 + 2);
+        let s = ldrow!(0, 2) + ldrow!(2, 3) + ldrow!(4, 4) + ldrow!(6, 5) + ldrow!(8, 6);
         r += s * s;
     }
     // Pattern 16
     {
-        let s = ld!(-xs4 + 2) + ld!(-xs2 + 1) + ld!(0) + ld!(xs2 - 1) + ld!(xs4 - 2);
+        let s = ldrow!(0, 6) + ldrow!(2, 5) + ldrow!(4, 4) + ldrow!(6, 3) + ldrow!(8, 2);
         r += s * s;
     }
 

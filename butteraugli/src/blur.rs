@@ -183,8 +183,47 @@ fn convolve_horizontal_interior_v3(
         let row_in = input.row(y);
         let row_out = output.row_mut(y);
 
-        // SIMD path: process 8 pixels at a time, write sequentially
-        for chunk_idx in 0..simd_chunks {
+        // SIMD path: process eight independent 8-pixel vectors together.
+        // Every output pixel keeps the same ordered kernel-chain arithmetic;
+        // interleaving independent x positions covers the FMA latency.
+        let mut chunk_idx = 0;
+        while chunk_idx + 8 <= simd_chunks {
+            let x = border1 + chunk_idx * 8;
+            let d = x - half;
+            let base = &row_in[d..d + kernel_len + 63];
+            let mut sum0 = f32x8::zero(token);
+            let mut sum1 = f32x8::zero(token);
+            let mut sum2 = f32x8::zero(token);
+            let mut sum3 = f32x8::zero(token);
+            let mut sum4 = f32x8::zero(token);
+            let mut sum5 = f32x8::zero(token);
+            let mut sum6 = f32x8::zero(token);
+            let mut sum7 = f32x8::zero(token);
+
+            for (j, &k) in scaled_kernel.iter().enumerate() {
+                let w = f32x8::splat(token, k);
+                sum0 = f32x8::from_slice(token, &base[j..]).mul_add(w, sum0);
+                sum1 = f32x8::from_slice(token, &base[j + 8..]).mul_add(w, sum1);
+                sum2 = f32x8::from_slice(token, &base[j + 16..]).mul_add(w, sum2);
+                sum3 = f32x8::from_slice(token, &base[j + 24..]).mul_add(w, sum3);
+                sum4 = f32x8::from_slice(token, &base[j + 32..]).mul_add(w, sum4);
+                sum5 = f32x8::from_slice(token, &base[j + 40..]).mul_add(w, sum5);
+                sum6 = f32x8::from_slice(token, &base[j + 48..]).mul_add(w, sum6);
+                sum7 = f32x8::from_slice(token, &base[j + 56..]).mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            chunk_idx += 8;
+        }
+
+        while chunk_idx < simd_chunks {
             let x = border1 + chunk_idx * 8;
             let d = x - half;
             let base = &row_in[d..d + kernel_len + 7];
@@ -195,9 +234,8 @@ fn convolve_horizontal_interior_v3(
                 sum = loaded.mul_add(f32x8::splat(token, k), sum);
             }
 
-            // Sequential write — no cache misses
-            let results = sum.to_array();
-            row_out[x..x + 8].copy_from_slice(&results);
+            sum.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            chunk_idx += 1;
         }
 
         // Scalar tail
@@ -242,7 +280,47 @@ fn convolve_horizontal_interior_v4(
         let row_in = input.row(y);
         let row_out = output.row_mut(y);
 
-        for chunk_idx in 0..simd_chunks {
+        // Interleave eight independent x positions. The ordered arithmetic for
+        // each output pixel is unchanged, but the independent accumulators
+        // cover the FMA latency.
+        let mut chunk_idx = 0;
+        while chunk_idx + 8 <= simd_chunks {
+            let x = border1 + chunk_idx * 16;
+            let d = x - half;
+            let base = &row_in[d..d + kernel_len + 127];
+            let mut sum0 = f32x16::zero(token);
+            let mut sum1 = f32x16::zero(token);
+            let mut sum2 = f32x16::zero(token);
+            let mut sum3 = f32x16::zero(token);
+            let mut sum4 = f32x16::zero(token);
+            let mut sum5 = f32x16::zero(token);
+            let mut sum6 = f32x16::zero(token);
+            let mut sum7 = f32x16::zero(token);
+
+            for (j, &k) in scaled_kernel.iter().enumerate() {
+                let w = f32x16::splat(token, k);
+                sum0 = f32x16::from_slice(token, &base[j..]).mul_add(w, sum0);
+                sum1 = f32x16::from_slice(token, &base[j + 16..]).mul_add(w, sum1);
+                sum2 = f32x16::from_slice(token, &base[j + 32..]).mul_add(w, sum2);
+                sum3 = f32x16::from_slice(token, &base[j + 48..]).mul_add(w, sum3);
+                sum4 = f32x16::from_slice(token, &base[j + 64..]).mul_add(w, sum4);
+                sum5 = f32x16::from_slice(token, &base[j + 80..]).mul_add(w, sum5);
+                sum6 = f32x16::from_slice(token, &base[j + 96..]).mul_add(w, sum6);
+                sum7 = f32x16::from_slice(token, &base[j + 112..]).mul_add(w, sum7);
+            }
+
+            row_out[x..x + 16].copy_from_slice(&sum0.to_array());
+            row_out[x + 16..x + 32].copy_from_slice(&sum1.to_array());
+            row_out[x + 32..x + 48].copy_from_slice(&sum2.to_array());
+            row_out[x + 48..x + 64].copy_from_slice(&sum3.to_array());
+            row_out[x + 64..x + 80].copy_from_slice(&sum4.to_array());
+            row_out[x + 80..x + 96].copy_from_slice(&sum5.to_array());
+            row_out[x + 96..x + 112].copy_from_slice(&sum6.to_array());
+            row_out[x + 112..x + 128].copy_from_slice(&sum7.to_array());
+            chunk_idx += 8;
+        }
+
+        while chunk_idx < simd_chunks {
             let x = border1 + chunk_idx * 16;
             let d = x - half;
             let base = &row_in[d..d + kernel_len + 15];
@@ -253,8 +331,8 @@ fn convolve_horizontal_interior_v4(
                 sum = loaded.mul_add(f32x16::splat(token, k), sum);
             }
 
-            let results = sum.to_array();
-            row_out[x..x + 16].copy_from_slice(&results);
+            row_out[x..x + 16].copy_from_slice(&sum.to_array());
+            chunk_idx += 1;
         }
 
         for x in simd_end..border2 {
@@ -273,6 +351,7 @@ fn convolve_horizontal_interior_v4(
 /// NEON non-transposing horizontal convolution interior.
 #[cfg(target_arch = "aarch64")]
 #[archmage::rite]
+#[allow(clippy::too_many_arguments)]
 fn convolve_horizontal_interior_neon(
     token: archmage::NeonToken,
     input: &ImageF,
@@ -297,7 +376,54 @@ fn convolve_horizontal_interior_neon(
         let row_in = input.row(y);
         let row_out = output.row_mut(y);
 
-        for chunk_idx in 0..simd_chunks {
+        // Interleave eight independent x positions. The ordered arithmetic for
+        // each output pixel is unchanged, but the independent accumulators
+        // cover the FMA latency.
+        let mut chunk_idx = 0;
+        while chunk_idx + 8 <= simd_chunks {
+            let x = border1 + chunk_idx * 8;
+            let d = x - half;
+            let base = &row_in[d..d + kernel_len + 63];
+            let mut sum0 = f32x8::zero(token);
+            let mut sum1 = f32x8::zero(token);
+            let mut sum2 = f32x8::zero(token);
+            let mut sum3 = f32x8::zero(token);
+            let mut sum4 = f32x8::zero(token);
+            let mut sum5 = f32x8::zero(token);
+            let mut sum6 = f32x8::zero(token);
+            let mut sum7 = f32x8::zero(token);
+
+            for (j, &k) in scaled_kernel.iter().enumerate() {
+                let w = f32x8::splat(token, k);
+                sum0 = f32x8::load(token, (&base[j..j + 8]).try_into().unwrap()).mul_add(w, sum0);
+                sum1 =
+                    f32x8::load(token, (&base[j + 8..j + 16]).try_into().unwrap()).mul_add(w, sum1);
+                sum2 = f32x8::load(token, (&base[j + 16..j + 24]).try_into().unwrap())
+                    .mul_add(w, sum2);
+                sum3 = f32x8::load(token, (&base[j + 24..j + 32]).try_into().unwrap())
+                    .mul_add(w, sum3);
+                sum4 = f32x8::load(token, (&base[j + 32..j + 40]).try_into().unwrap())
+                    .mul_add(w, sum4);
+                sum5 = f32x8::load(token, (&base[j + 40..j + 48]).try_into().unwrap())
+                    .mul_add(w, sum5);
+                sum6 = f32x8::load(token, (&base[j + 48..j + 56]).try_into().unwrap())
+                    .mul_add(w, sum6);
+                sum7 = f32x8::load(token, (&base[j + 56..j + 64]).try_into().unwrap())
+                    .mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            chunk_idx += 8;
+        }
+
+        while chunk_idx < simd_chunks {
             let x = border1 + chunk_idx * 8;
             let d = x - half;
             let base = &row_in[d..d + kernel_len + 7];
@@ -309,6 +435,7 @@ fn convolve_horizontal_interior_neon(
             }
 
             sum.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            chunk_idx += 1;
         }
 
         for x in simd_end..border2 {
@@ -327,6 +454,7 @@ fn convolve_horizontal_interior_neon(
 /// WASM SIMD128 non-transposing horizontal convolution interior.
 #[cfg(target_arch = "wasm32")]
 #[archmage::rite]
+#[allow(clippy::too_many_arguments)]
 fn convolve_horizontal_interior_wasm128(
     token: archmage::Wasm128Token,
     input: &ImageF,
@@ -351,7 +479,54 @@ fn convolve_horizontal_interior_wasm128(
         let row_in = input.row(y);
         let row_out = output.row_mut(y);
 
-        for chunk_idx in 0..simd_chunks {
+        // Interleave eight independent x positions. The ordered arithmetic for
+        // each output pixel is unchanged, but the independent accumulators
+        // cover the FMA latency.
+        let mut chunk_idx = 0;
+        while chunk_idx + 8 <= simd_chunks {
+            let x = border1 + chunk_idx * 8;
+            let d = x - half;
+            let base = &row_in[d..d + kernel_len + 63];
+            let mut sum0 = f32x8::zero(token);
+            let mut sum1 = f32x8::zero(token);
+            let mut sum2 = f32x8::zero(token);
+            let mut sum3 = f32x8::zero(token);
+            let mut sum4 = f32x8::zero(token);
+            let mut sum5 = f32x8::zero(token);
+            let mut sum6 = f32x8::zero(token);
+            let mut sum7 = f32x8::zero(token);
+
+            for (j, &k) in scaled_kernel.iter().enumerate() {
+                let w = f32x8::splat(token, k);
+                sum0 = f32x8::load(token, (&base[j..j + 8]).try_into().unwrap()).mul_add(w, sum0);
+                sum1 =
+                    f32x8::load(token, (&base[j + 8..j + 16]).try_into().unwrap()).mul_add(w, sum1);
+                sum2 = f32x8::load(token, (&base[j + 16..j + 24]).try_into().unwrap())
+                    .mul_add(w, sum2);
+                sum3 = f32x8::load(token, (&base[j + 24..j + 32]).try_into().unwrap())
+                    .mul_add(w, sum3);
+                sum4 = f32x8::load(token, (&base[j + 32..j + 40]).try_into().unwrap())
+                    .mul_add(w, sum4);
+                sum5 = f32x8::load(token, (&base[j + 40..j + 48]).try_into().unwrap())
+                    .mul_add(w, sum5);
+                sum6 = f32x8::load(token, (&base[j + 48..j + 56]).try_into().unwrap())
+                    .mul_add(w, sum6);
+                sum7 = f32x8::load(token, (&base[j + 56..j + 64]).try_into().unwrap())
+                    .mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            chunk_idx += 8;
+        }
+
+        while chunk_idx < simd_chunks {
             let x = border1 + chunk_idx * 8;
             let d = x - half;
             let base = &row_in[d..d + kernel_len + 7];
@@ -363,6 +538,7 @@ fn convolve_horizontal_interior_wasm128(
             }
 
             sum.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            chunk_idx += 1;
         }
 
         for x in simd_end..border2 {
@@ -456,6 +632,52 @@ fn convolve_vertical_v3(
         let row_out = output.row_mut(y);
 
         let mut x = 0;
+
+        macro_rules! load8 {
+            ($base:expr) => {
+                f32x8::load(token, (&in_data[$base..$base + 8]).try_into().unwrap())
+            };
+        }
+
+        // Eight independent accumulators cover the FMA latency/throughput
+        // product on AVX2 cores. Every output pixel keeps the same ordered
+        // kernel-chain arithmetic; only independent x positions are interleaved.
+        while x + 64 <= simd_width {
+            let base0 = start_y * in_stride + x;
+            let w0 = f32x8::splat(token, scaled_kernel[0]);
+            let mut sum0 = load8!(base0) * w0;
+            let mut sum1 = load8!(base0 + 8) * w0;
+            let mut sum2 = load8!(base0 + 16) * w0;
+            let mut sum3 = load8!(base0 + 24) * w0;
+            let mut sum4 = load8!(base0 + 32) * w0;
+            let mut sum5 = load8!(base0 + 40) * w0;
+            let mut sum6 = load8!(base0 + 48) * w0;
+            let mut sum7 = load8!(base0 + 56) * w0;
+
+            for (ki, &kw) in scaled_kernel.iter().enumerate().skip(1) {
+                let base = base0 + ki * in_stride;
+                let w = f32x8::splat(token, kw);
+                sum0 = load8!(base).mul_add(w, sum0);
+                sum1 = load8!(base + 8).mul_add(w, sum1);
+                sum2 = load8!(base + 16).mul_add(w, sum2);
+                sum3 = load8!(base + 24).mul_add(w, sum3);
+                sum4 = load8!(base + 32).mul_add(w, sum4);
+                sum5 = load8!(base + 40).mul_add(w, sum5);
+                sum6 = load8!(base + 48).mul_add(w, sum6);
+                sum7 = load8!(base + 56).mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            x += 64;
+        }
+
         while x + 8 <= simd_width {
             // First kernel row: multiply (result stays in register)
             let base0 = start_y * in_stride + x;
@@ -600,6 +822,51 @@ fn convolve_vertical_v4(
         let row_out = output.row_mut(y);
 
         let mut x = 0;
+
+        macro_rules! load16 {
+            ($base:expr) => {
+                f32x16::from_slice(token, &in_data[$base..])
+            };
+        }
+
+        // Eight independent x positions cover the FMA latency. Every output
+        // pixel keeps the same ordered kernel-chain arithmetic.
+        while x + 128 <= simd16_width {
+            let base0 = start_y * in_stride + x;
+            let w0 = f32x16::splat(token, scaled_kernel[0]);
+            let mut sum0 = load16!(base0) * w0;
+            let mut sum1 = load16!(base0 + 16) * w0;
+            let mut sum2 = load16!(base0 + 32) * w0;
+            let mut sum3 = load16!(base0 + 48) * w0;
+            let mut sum4 = load16!(base0 + 64) * w0;
+            let mut sum5 = load16!(base0 + 80) * w0;
+            let mut sum6 = load16!(base0 + 96) * w0;
+            let mut sum7 = load16!(base0 + 112) * w0;
+
+            for (ki, &kw) in scaled_kernel.iter().enumerate().skip(1) {
+                let base = base0 + ki * in_stride;
+                let w = f32x16::splat(token, kw);
+                sum0 = load16!(base).mul_add(w, sum0);
+                sum1 = load16!(base + 16).mul_add(w, sum1);
+                sum2 = load16!(base + 32).mul_add(w, sum2);
+                sum3 = load16!(base + 48).mul_add(w, sum3);
+                sum4 = load16!(base + 64).mul_add(w, sum4);
+                sum5 = load16!(base + 80).mul_add(w, sum5);
+                sum6 = load16!(base + 96).mul_add(w, sum6);
+                sum7 = load16!(base + 112).mul_add(w, sum7);
+            }
+
+            row_out[x..x + 16].copy_from_slice(&sum0.to_array());
+            row_out[x + 16..x + 32].copy_from_slice(&sum1.to_array());
+            row_out[x + 32..x + 48].copy_from_slice(&sum2.to_array());
+            row_out[x + 48..x + 64].copy_from_slice(&sum3.to_array());
+            row_out[x + 64..x + 80].copy_from_slice(&sum4.to_array());
+            row_out[x + 80..x + 96].copy_from_slice(&sum5.to_array());
+            row_out[x + 96..x + 112].copy_from_slice(&sum6.to_array());
+            row_out[x + 112..x + 128].copy_from_slice(&sum7.to_array());
+            x += 128;
+        }
+
         while x + 16 <= simd16_width {
             let base0 = start_y * in_stride + x;
             let mut sum = f32x16::from_slice(token, &in_data[base0..])
@@ -715,6 +982,51 @@ fn convolve_vertical_neon(
         let row_out = output.row_mut(y);
 
         let mut x = 0;
+
+        macro_rules! load8 {
+            ($base:expr) => {
+                f32x8::load(token, (&in_data[$base..$base + 8]).try_into().unwrap())
+            };
+        }
+
+        // Eight independent x positions cover the FMA latency. Every output
+        // pixel keeps the same ordered kernel-chain arithmetic.
+        while x + 64 <= simd_width {
+            let base0 = start_y * in_stride + x;
+            let w0 = f32x8::splat(token, scaled_kernel[0]);
+            let mut sum0 = load8!(base0) * w0;
+            let mut sum1 = load8!(base0 + 8) * w0;
+            let mut sum2 = load8!(base0 + 16) * w0;
+            let mut sum3 = load8!(base0 + 24) * w0;
+            let mut sum4 = load8!(base0 + 32) * w0;
+            let mut sum5 = load8!(base0 + 40) * w0;
+            let mut sum6 = load8!(base0 + 48) * w0;
+            let mut sum7 = load8!(base0 + 56) * w0;
+
+            for (ki, &kw) in scaled_kernel.iter().enumerate().skip(1) {
+                let base = base0 + ki * in_stride;
+                let w = f32x8::splat(token, kw);
+                sum0 = load8!(base).mul_add(w, sum0);
+                sum1 = load8!(base + 8).mul_add(w, sum1);
+                sum2 = load8!(base + 16).mul_add(w, sum2);
+                sum3 = load8!(base + 24).mul_add(w, sum3);
+                sum4 = load8!(base + 32).mul_add(w, sum4);
+                sum5 = load8!(base + 40).mul_add(w, sum5);
+                sum6 = load8!(base + 48).mul_add(w, sum6);
+                sum7 = load8!(base + 56).mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            x += 64;
+        }
+
         while x + 8 <= simd_width {
             let base0 = start_y * in_stride + x;
             let mut sum = f32x8::load(token, (&in_data[base0..base0 + 8]).try_into().unwrap())
@@ -827,6 +1139,51 @@ fn convolve_vertical_wasm128(
         let row_out = output.row_mut(y);
 
         let mut x = 0;
+
+        macro_rules! load8 {
+            ($base:expr) => {
+                f32x8::load(token, (&in_data[$base..$base + 8]).try_into().unwrap())
+            };
+        }
+
+        // Eight independent x positions cover the FMA latency. Every output
+        // pixel keeps the same ordered kernel-chain arithmetic.
+        while x + 64 <= simd_width {
+            let base0 = start_y * in_stride + x;
+            let w0 = f32x8::splat(token, scaled_kernel[0]);
+            let mut sum0 = load8!(base0) * w0;
+            let mut sum1 = load8!(base0 + 8) * w0;
+            let mut sum2 = load8!(base0 + 16) * w0;
+            let mut sum3 = load8!(base0 + 24) * w0;
+            let mut sum4 = load8!(base0 + 32) * w0;
+            let mut sum5 = load8!(base0 + 40) * w0;
+            let mut sum6 = load8!(base0 + 48) * w0;
+            let mut sum7 = load8!(base0 + 56) * w0;
+
+            for (ki, &kw) in scaled_kernel.iter().enumerate().skip(1) {
+                let base = base0 + ki * in_stride;
+                let w = f32x8::splat(token, kw);
+                sum0 = load8!(base).mul_add(w, sum0);
+                sum1 = load8!(base + 8).mul_add(w, sum1);
+                sum2 = load8!(base + 16).mul_add(w, sum2);
+                sum3 = load8!(base + 24).mul_add(w, sum3);
+                sum4 = load8!(base + 32).mul_add(w, sum4);
+                sum5 = load8!(base + 40).mul_add(w, sum5);
+                sum6 = load8!(base + 48).mul_add(w, sum6);
+                sum7 = load8!(base + 56).mul_add(w, sum7);
+            }
+
+            sum0.store((&mut row_out[x..x + 8]).try_into().unwrap());
+            sum1.store((&mut row_out[x + 8..x + 16]).try_into().unwrap());
+            sum2.store((&mut row_out[x + 16..x + 24]).try_into().unwrap());
+            sum3.store((&mut row_out[x + 24..x + 32]).try_into().unwrap());
+            sum4.store((&mut row_out[x + 32..x + 40]).try_into().unwrap());
+            sum5.store((&mut row_out[x + 40..x + 48]).try_into().unwrap());
+            sum6.store((&mut row_out[x + 48..x + 56]).try_into().unwrap());
+            sum7.store((&mut row_out[x + 56..x + 64]).try_into().unwrap());
+            x += 64;
+        }
+
         while x + 8 <= simd_width {
             let base0 = start_y * in_stride + x;
             let mut sum = f32x8::load(token, (&in_data[base0..base0 + 8]).try_into().unwrap())

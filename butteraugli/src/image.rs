@@ -7,12 +7,30 @@ use imgref::ImgVec;
 use std::ops::{Index, IndexMut};
 use std::sync::{Mutex, PoisonError};
 
+/// Row stride used by owned image planes.
+///
+/// Rows stay aligned to 16 floats (64 bytes) for SIMD. If the aligned row
+/// stride is a multiple of 16 cache-line groups, vertical filter windows can
+/// place more row starts in one L1 cache set than the set has ways. Add one
+/// lane group in that case; because 64 is a power of two, the resulting odd
+/// group count distributes consecutive rows across cache sets. Other strides
+/// already distribute the longest kernel window well enough, so they do not
+/// pay for extra padding. Padding is never read, making this a pure layout
+/// change.
+pub(crate) fn aligned_stride(width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let units = width.div_ceil(16);
+    (units + usize::from(units.is_multiple_of(16))) * 16
+}
+
 /// Largest padded plane used by Malta and transposed blur, in bytes.
 pub(crate) fn padded_plane_bytes(width: usize, height: usize) -> Option<usize> {
     let w = width.checked_add(8)?;
     let h = height.checked_add(8)?;
-    let rows = (w.checked_add(15)? & !15).checked_mul(h)?;
-    let transposed = (h.checked_add(15)? & !15).checked_mul(w)?;
+    let rows = aligned_stride(w).checked_mul(h)?;
+    let transposed = aligned_stride(h).checked_mul(w)?;
     rows.max(transposed).checked_mul(size_of::<f32>())
 }
 
@@ -116,9 +134,8 @@ impl BufferPool {
     }
 
     /// Takes a buffer for `needed` elements, preferring exact capacity.
-    /// Returns stale data — caller must zero-fill if needed.
-    ///
-    /// With `unsafe-performance`, new allocations skip zero-fill entirely.
+    /// Reused buffers may contain stale data — caller must zero-fill if needed.
+    /// Fresh allocations are zero-filled.
     pub(crate) fn take(&self, needed: usize) -> Vec<f32> {
         let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         // Exact shapes remain preferred. Configured comparison caches may
@@ -143,33 +160,12 @@ impl BufferPool {
             drop(pool); // release lock before potential realloc
             buf.truncate(needed);
             if buf.len() < needed {
-                #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
-                #[allow(clippy::uninit_vec)]
-                {
-                    buf.reserve(needed - buf.len());
-                    // SAFETY: f32 has no validity invariant beyond being initialized.
-                    // Callers (from_pool_dirty) overwrite all data before reading.
-                    unsafe { buf.set_len(needed) };
-                }
-                #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
                 buf.resize(needed, 0.0);
             }
             buf
         } else {
             drop(pool); // release lock before allocation
-            #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
-            #[allow(clippy::uninit_vec)]
-            {
-                let mut buf = Vec::with_capacity(needed);
-                // SAFETY: f32 has no validity invariant beyond being initialized.
-                // Callers (from_pool_dirty) overwrite all data before reading.
-                unsafe { buf.set_len(needed) };
-                buf
-            }
-            #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
-            {
-                vec![0.0; needed]
-            }
+            vec![0.0; needed]
         }
     }
 
@@ -372,41 +368,9 @@ impl ImageF {
     /// Creates a new image filled with zeros.
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
-        // Align stride to 16 floats (64 bytes) for SIMD
-        let stride = (width + 15) & !15;
+        let stride = aligned_stride(width);
         Self {
             data: PlaneStorage::Owned(vec![0.0; stride * height]),
-            width,
-            height,
-            stride,
-        }
-    }
-
-    /// Creates a new image WITHOUT zero-filling (when `unsafe-performance` is enabled).
-    ///
-    /// Without the feature, this falls back to zero-filled allocation (same as `new`).
-    /// Use this only when the allocation will be fully populated before reading
-    /// (e.g., blur output, copy targets, format conversion outputs).
-    #[must_use]
-    pub(crate) fn new_uninit(width: usize, height: usize) -> Self {
-        let stride = (width + 15) & !15;
-        let needed = stride * height;
-        #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
-        let data = {
-            let mut buf = Vec::with_capacity(needed);
-            // SAFETY: f32 has no validity invariant beyond being initialized memory.
-            // Any bit pattern is a valid f32 (including NaN/Inf). Callers must
-            // overwrite all data before reading.
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                buf.set_len(needed);
-            }
-            buf
-        };
-        #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
-        let data = vec![0.0; needed];
-        Self {
-            data: PlaneStorage::Owned(data),
             width,
             height,
             stride,
@@ -445,7 +409,7 @@ impl ImageF {
     /// Creates an image filled with a constant value.
     #[must_use]
     pub fn filled(width: usize, height: usize, value: f32) -> Self {
-        let stride = (width + 15) & !15;
+        let stride = aligned_stride(width);
         Self {
             data: PlaneStorage::Owned(vec![value; stride * height]),
             width,
@@ -527,11 +491,6 @@ impl ImageF {
         self.data[y * self.stride + x] = value;
     }
 
-    // The unsafe-performance gated {get,set,row,row_mut}_unchecked accessors
-    // that used to live here were removed: nothing called them in any
-    // feature combination (the Malta hot loops index slices directly with
-    // their own pre-validated unchecked access).
-
     /// Returns a raw pointer to the data for SIMD operations.
     #[inline]
     #[must_use]
@@ -565,7 +524,7 @@ impl ImageF {
     /// the caller will overwrite every pixel (e.g., blur output buffers).
     #[must_use]
     pub fn from_pool_dirty(width: usize, height: usize, pool: &BufferPool) -> Self {
-        let stride = (width + 15) & !15;
+        let stride = aligned_stride(width);
         let needed = stride * height;
         let data = pool.take(needed);
 
@@ -671,24 +630,6 @@ impl Image3F {
                 ImageF::new(width, height),
                 ImageF::new(width, height),
                 ImageF::new(width, height),
-            ],
-        }
-    }
-
-    /// Creates a new 3-channel image WITHOUT zero-filling.
-    ///
-    /// Callers MUST overwrite every pixel before reading.
-    // Only called from the #[cfg(test)] PsychoImage::new constructor; the
-    // non-test lib target sees it as dead, which surfaces when the
-    // `internals` feature drops the module-level allow(dead_code).
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn new_uninit(width: usize, height: usize) -> Self {
-        Self {
-            planes: [
-                ImageF::new_uninit(width, height),
-                ImageF::new_uninit(width, height),
-                ImageF::new_uninit(width, height),
             ],
         }
     }
@@ -920,7 +861,6 @@ mod tests {
         let fresh = pool.take(4);
         assert_eq!(fresh.len(), 4);
         assert_eq!(fresh.capacity(), 4);
-        #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
         assert_eq!(fresh, vec![0.0; 4]);
     }
 
@@ -945,6 +885,29 @@ mod tests {
         assert_eq!(img.height(), 50);
         assert!(img.stride() >= 100);
         assert_eq!(img.stride() % 16, 0); // Aligned
+    }
+
+    #[test]
+    fn aligned_stride_pads_only_cache_alias_prone_widths() {
+        assert_eq!(super::aligned_stride(0), 0);
+        for width in [1, 15, 16, 17, 100, 512, 768, 1024, 1536, 1920, 2048] {
+            let stride = super::aligned_stride(width);
+            assert!(stride >= width);
+            assert_eq!(stride % 16, 0);
+        }
+
+        // Multiples of 16 cache-line groups can overflow one L1 set in the
+        // longest vertical kernel window; shifting by one group avoids that.
+        assert_eq!(super::aligned_stride(512), 528);
+        assert_eq!(super::aligned_stride(768), 784);
+        assert_eq!(super::aligned_stride(1024), 1040);
+        assert_eq!(super::aligned_stride(1536), 1552);
+        assert_eq!(super::aligned_stride(2048), 2064);
+
+        // Other widths already distribute consecutive rows across enough
+        // cache sets, so they keep the smallest aligned stride.
+        assert_eq!(super::aligned_stride(100), 112);
+        assert_eq!(super::aligned_stride(1920), 1920);
     }
 
     #[test]

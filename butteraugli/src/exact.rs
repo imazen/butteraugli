@@ -992,27 +992,6 @@ fn subsample_planar_strides_stop(
     Ok(out)
 }
 
-pub(crate) fn compare_reference(
-    reference: &PsychoImage,
-    reference_mask: &crate::mask::PrecomputedMask,
-    half: Option<(&PsychoImage, &crate::mask::PrecomputedMask)>,
-    input: Input<'_>,
-    params: &ButteraugliParams,
-    pool: &BufferPool,
-    stop: &dyn Stop,
-) -> Result<crate::ButteraugliResult, ButteraugliError> {
-    compare_reference_mode(
-        reference,
-        reference_mask,
-        half,
-        input,
-        params,
-        pool,
-        true,
-        stop,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compare_reference_mode(
     reference: &PsychoImage,

@@ -42,18 +42,12 @@ impl PsychoImage {
     #[cfg(test)]
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
-        // All planes are fully overwritten by separate_frequencies, skip zeroing
+        // All planes are fully overwritten by separate_frequencies.
         Self {
-            uhf: [
-                ImageF::new_uninit(width, height),
-                ImageF::new_uninit(width, height),
-            ],
-            hf: [
-                ImageF::new_uninit(width, height),
-                ImageF::new_uninit(width, height),
-            ],
-            mf: Image3F::new_uninit(width, height),
-            lf: Image3F::new_uninit(width, height),
+            uhf: [ImageF::new(width, height), ImageF::new(width, height)],
+            hf: [ImageF::new(width, height), ImageF::new(width, height)],
+            mf: Image3F::new(width, height),
+            lf: Image3F::new(width, height),
         }
     }
 
@@ -596,10 +590,10 @@ pub(crate) fn separate_hf_and_uhf_numerics<const EXACT: bool>(
 
 /// Performs the full frequency decomposition on an XYB image.
 ///
-/// Borrowed variant for tests and the unstable `internals` API. The production
-/// pipeline owns its XYB image and uses `separate_frequencies_owned` so those
-/// input buffers can be recycled immediately after LF/MF extraction.
-#[cfg(any(test, feature = "internals"))]
+/// Borrowed variant for tests. The production pipeline owns its XYB image and
+/// uses `separate_frequencies_owned` so those input buffers can be recycled
+/// immediately after LF/MF extraction.
+#[cfg(test)]
 pub fn separate_frequencies(xyb: &Image3F, pool: &BufferPool) -> PsychoImage {
     let width = xyb.width();
     let height = xyb.height();

@@ -2,8 +2,7 @@
 //!
 //! Run: `cargo bench -p butteraugli-bench --bench malta_callgrind`
 
-use butteraugli::image::{BufferPool, ImageF};
-use butteraugli::malta::malta_diff_map;
+use butteraugli::__bench::{BufferPool, ImageF, malta_diff_map};
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
 

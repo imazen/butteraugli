@@ -16,11 +16,13 @@ fn byte_budgets_preserve_strided_scores_and_bound_idle_storage() {
                 w,
                 h,
                 stride,
-                ButteraugliParams::default(),
+                ButteraugliParams::default().with_compute_diffmap(true),
             )
             .unwrap();
             for bytes in [0, 1, 1024, 1024 * 1024, 32 * 1024 * 1024] {
-                let params = ButteraugliParams::default().with_scratch_cache_bytes(bytes);
+                let params = ButteraugliParams::default()
+                    .with_compute_diffmap(true)
+                    .with_scratch_cache_bytes(bytes);
                 let mut configured = ButteraugliReference::new_linear_planar(
                     &src,
                     &src,

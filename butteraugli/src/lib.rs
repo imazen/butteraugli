@@ -64,24 +64,17 @@
 //! - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it)
 //! - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution — faster on
 //!   non-AVX-512 hardware but NOT score-parity with libjxl; off by default
-//! - **`unsafe-performance`**: unchecked indexing in hot loops (pre-validated ranges)
-//! - **`forbid-unsafe`**: forbid all unsafe code, overriding `unsafe-performance`
 //! - **`linear-planes`**: the `linear_planes` module — a small, documented,
 //!   supported API for callers holding planar linear-light `f32` planes
 //!   (typed strided inputs, a reference builder for repeated scoring,
 //!   explicit resolution/strip modes, max-norm + 3-norm + optional diffmap)
-//! - **`internals`**: expose internal modules for testing/benchmarking
-//!   (unstable, no compatibility promise — prefer `linear-planes`)
 //!
 //! ## References
 //!
 //! - <https://github.com/google/butteraugli>
 //! - <https://github.com/libjxl/libjxl>
 
-#![cfg_attr(
-    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))),
-    forbid(unsafe_code)
-)]
+#![forbid(unsafe_code)]
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 // `(a + b) * 0.5` is the literal libjxl formula at every site that trips this
@@ -133,12 +126,8 @@
 // TODO(post-iir-blur): migrate per archmage 0.9.20 deprecation notes, then remove.
 #![allow(deprecated)]
 
-// Internal modules - exposed with "internals" feature for testing/benchmarking.
-// The pub(crate) variants allow dead_code because these modules contain items
-// that are only reachable via the "internals" feature or cpp-parity tests.
-#[cfg(feature = "internals")]
-pub mod blur;
-#[cfg(not(feature = "internals"))]
+// Internal modules. They allow dead_code where some items are only reachable
+// via the crate-internal `__bench` re-export or the local cpp-parity tests.
 #[allow(dead_code)]
 pub(crate) mod blur;
 
@@ -146,34 +135,19 @@ pub(crate) mod blur;
 #[allow(dead_code)]
 pub(crate) mod blur_iir;
 
-#[cfg(feature = "internals")]
-pub mod consts;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod consts;
 
 mod diff;
 
-#[cfg(feature = "internals")]
-pub mod image;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod image;
 
-#[cfg(feature = "internals")]
-pub mod malta;
-#[cfg(not(feature = "internals"))]
 pub(crate) mod malta;
 
-#[cfg(feature = "internals")]
-pub mod mask;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod mask;
 
-#[cfg(feature = "internals")]
-pub mod opsin;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod opsin;
 
@@ -209,10 +183,19 @@ pub use strip::{
     butteraugli_strip_with_config, butteraugli_strip_with_stop,
 };
 
-#[cfg(feature = "internals")]
-pub mod psycho;
-#[cfg(not(feature = "internals"))]
 pub(crate) mod psycho;
+
+/// Crate-internal kernel surface for the unpublished in-repo
+/// `butteraugli-bench` per-kernel benchmarks. `#[doc(hidden)]`, unstable, and
+/// not part of the supported API — every item here may change or vanish with
+/// any internal refactor.
+#[cfg(feature = "__bench")]
+#[doc(hidden)]
+pub mod __bench {
+    pub use crate::blur::{blur_mirrored_5x5, gaussian_blur};
+    pub use crate::image::{BufferPool, ImageF};
+    pub use crate::malta::malta_diff_map;
+}
 
 // Re-export imgref and rgb types for convenience
 pub use imgref::{Img, ImgRef, ImgVec};

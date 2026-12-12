@@ -19,9 +19,7 @@
 //! after which it cannot be disabled and this bench skips rather than
 //! silently reporting the SIMD path under both labels.
 
-use butteraugli::blur::{blur_mirrored_5x5, gaussian_blur};
-use butteraugli::image::{BufferPool, ImageF};
-use butteraugli::malta::malta_diff_map;
+use butteraugli::__bench::{BufferPool, ImageF, blur_mirrored_5x5, gaussian_blur, malta_diff_map};
 use zenbench::black_box;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

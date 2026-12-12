@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "butteraugli"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "almost-enough",
  "approx",
@@ -245,8 +245,8 @@ name = "butteraugli-bench"
 version = "0.0.0"
 dependencies = [
  "archmage",
+ "butteraugli 0.10.0",
  "butteraugli 0.9.3",
- "butteraugli 0.9.4",
  "bytemuck",
  "cc",
  "iai-callgrind",
@@ -260,9 +260,9 @@ dependencies = [
 
 [[package]]
 name = "butteraugli-cli"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
- "butteraugli 0.9.4",
+ "butteraugli 0.10.0",
  "clap",
  "colored",
  "image",

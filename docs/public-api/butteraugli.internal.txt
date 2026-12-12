@@ -1,5 +1,5 @@
 # butteraugli public API — doc(hidden) items and excluded-feature surface
-# excluded features: (none)
+# excluded features: __bench
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,17 +9,23 @@
 
 ## summary
 #
-#   inherent methods                            7
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)         3
+#   free functions                              3
+#   inherent methods                           38
 #   struct fields                               4
 #   enum variants                               2
-#   trait roster entries (type × trait)         8
+#   trait roster entries (type × trait)        15
+#   auto-trait-complete types                   1
+#   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            7
+#   (root)                            8
+#   __bench                          37
 #   linear_planes                     4
 #   precompute                        2
 
-## items (13 lines)
+## items (51 lines)
 
 #[non_exhaustive] pub ButteraugliError::InvalidBufferSize
 #[non_exhaustive] pub ButteraugliError::InvalidDimensions
@@ -28,20 +34,65 @@ pub ButteraugliError::InvalidBufferSize::expected: usize
 pub ButteraugliError::InvalidDimensions::height: usize
 pub ButteraugliError::InvalidDimensions::width: usize
 pub fn Numerics::assert_fields_are_eq(&self)
+pub fn __bench::BufferPool::clone(&self) -> Self
+pub fn __bench::BufferPool::default() -> Self
+pub fn __bench::BufferPool::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn __bench::BufferPool::new() -> Self
+pub fn __bench::ImageF::as_mut_ptr(&mut self) -> *mut f32
+pub fn __bench::ImageF::as_ptr(&self) -> *const f32
+pub fn __bench::ImageF::clone(&self) -> __bench::ImageF
+pub fn __bench::ImageF::copy_from(&mut self, &Self)
+pub fn __bench::ImageF::data(&self) -> &[f32]
+pub fn __bench::ImageF::data_mut(&mut self) -> &mut [f32]
+pub fn __bench::ImageF::fill(&mut self, f32)
+pub fn __bench::ImageF::filled(usize, usize, f32) -> Self
+pub fn __bench::ImageF::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn __bench::ImageF::from_pool_dirty(usize, usize, &__bench::BufferPool) -> Self
+pub fn __bench::ImageF::from_pool_zeroed(usize, usize, &__bench::BufferPool) -> Self
+pub fn __bench::ImageF::from_vec(alloc::vec::Vec<f32>, usize, usize) -> Self
+pub fn __bench::ImageF::from_vec_padded(alloc::vec::Vec<f32>, usize, usize, usize) -> Self
+pub fn __bench::ImageF::get(&self, usize, usize) -> f32
+pub fn __bench::ImageF::height(&self) -> usize
+pub fn __bench::ImageF::index(&self, (usize, usize)) -> &Self::Output
+pub fn __bench::ImageF::index_mut(&mut self, (usize, usize)) -> &mut Self::Output
+pub fn __bench::ImageF::new(usize, usize) -> Self
+pub fn __bench::ImageF::recycle(self, &__bench::BufferPool)
+pub fn __bench::ImageF::row(&self, usize) -> &[f32]
+pub fn __bench::ImageF::row_full(&self, usize) -> &[f32]
+pub fn __bench::ImageF::row_full_mut(&mut self, usize) -> &mut [f32]
+pub fn __bench::ImageF::row_mut(&mut self, usize) -> &mut [f32]
+pub fn __bench::ImageF::same_size(&self, &Self) -> bool
+pub fn __bench::ImageF::set(&mut self, usize, usize, f32)
+pub fn __bench::ImageF::stride(&self) -> usize
+pub fn __bench::ImageF::width(&self) -> usize
+pub fn __bench::blur_mirrored_5x5(&__bench::ImageF, &[f32; 3], &__bench::BufferPool) -> __bench::ImageF
+pub fn __bench::gaussian_blur(&__bench::ImageF, f32, &__bench::BufferPool) -> __bench::ImageF
+pub fn __bench::malta_diff_map(&__bench::ImageF, &__bench::ImageF, f64, f64, f64, bool, &__bench::BufferPool) -> __bench::ImageF
 pub fn linear_planes::LinearColorSpace::assert_fields_are_eq(&self)
 pub fn linear_planes::Resolution::assert_fields_are_eq(&self)
 pub fn linear_planes::StripMode::assert_fields_are_eq(&self)
 pub fn linear_planes::Walk::assert_fields_are_eq(&self)
 pub fn precompute::ButteraugliReference::source_linear_rgb(&self) -> core::option::Option<&[f32]>
 pub fn precompute::ButteraugliReference::source_linear_rgb_owned(&self) -> core::option::Option<alloc::vec::Vec<f32>>
+pub mod __bench
+pub struct __bench::BufferPool
+pub struct __bench::ImageF
+pub type __bench::ImageF::Output = f32
 
-## trait impls (8 types)
+## trait impls (10 types)
 
 ButteraugliStripConfig: TrivialClone
 Numerics: TrivialClone
+__bench::BufferPool: Clone, Debug, Default
+__bench::ImageF: Clone, Debug, Index<(usize, usize)>, IndexMut<(usize, usize)>
 jxl_xyb::JxlXyb<'a>: TrivialClone
 linear_planes::LinearColorSpace: TrivialClone
 linear_planes::LinearPlanes<'a>: TrivialClone
 linear_planes::Resolution: TrivialClone
 linear_planes::StripMode: TrivialClone
 linear_planes::Walk: TrivialClone
+
+## auto traits
+
+1 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+__bench::BufferPool: !Freeze

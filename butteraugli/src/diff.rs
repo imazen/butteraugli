@@ -501,7 +501,7 @@ pub(crate) fn combine_channels_to_diffmap_fused(
 ) -> Result<ImageF, enough::StopReason> {
     let width = mask.width();
     let height = mask.height();
-    let mut diffmap = ImageF::new_uninit(width, height);
+    let mut diffmap = ImageF::new(width, height);
     let dc_w0 = WMUL[6] as f32;
     let dc_w1 = WMUL[7] as f32;
     let dc_w2 = WMUL[8] as f32;

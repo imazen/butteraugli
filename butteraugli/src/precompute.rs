@@ -119,8 +119,8 @@ impl ScaleData {
     /// `estimated_reference_bytes_matches_precompute`.
     #[must_use]
     fn estimated_byte_size(width: usize, height: usize) -> usize {
-        // ImageF aligns stride to 16 floats (64 B) — see `ImageF::new`.
-        let stride = (width + 15) & !15;
+        // ImageF uses the shared cache-aware aligned stride — see `ImageF::new`.
+        let stride = crate::image::aligned_stride(width);
         let plane = stride * height * core::mem::size_of::<f32>();
         // PsychoImage(uhf2 + hf2 + mf3 + lf3 = 10) + PrecomputedMask(2).
         12 * plane
@@ -1448,9 +1448,19 @@ impl ButteraugliReference {
         let cache_bytes = default_cache
             .max(limit.min(full.checked_mul(crate::image::MAX_CONFIGURED_POOL_BUFFERS)?));
         let cache_buffers = crate::image::MAX_CONFIGURED_POOL_BUFFERS;
-        let scratch = full
-            .checked_add(half)?
-            .checked_mul(3 + 10 + 6 * 2)?
+        let scratch_planes = full.checked_add(half)?.checked_mul(3 + 10 + 6 * 2)?;
+        // The plane count assumes perfect sequential reuse of scratch.
+        // Under rayon concurrency, pipeline phases overlap and concurrent
+        // workers hold distinct planes live at once; heaptrack measurements
+        // at saturated thread counts (benchmarks/ram_audit_2026-12-12) show
+        // the worst-case peak exceeding this nominal count by up to ~10%
+        // (roughly the Malta concurrency term again). Admission control
+        // must never under-estimate, so charge a 1/8 concurrency headroom
+        // on the plane-scratch term. At low thread counts the envelope is
+        // correspondingly conservative: it is calibrated for the saturated
+        // worst case, which is what admission decisions must cover.
+        let scratch = scratch_planes
+            .checked_add(scratch_planes / 8)?
             .checked_add(cache_bytes)?;
         // Each construction scale owns a pool of at most MAX_POOL_BUFFERS
         // Vec descriptors; compare shares the full scale's pool.
@@ -1624,7 +1634,7 @@ impl ButteraugliReference {
         rgb: &[f32],
         stop: &dyn Stop,
     ) -> Result<ButteraugliResult, ButteraugliError> {
-        self.compare_linear_impl_mode(rgb, true, stop)
+        self.compare_linear_impl_mode(rgb, self.params.compute_diffmap(), stop)
     }
 
     fn compare_linear_impl_mode(
@@ -2242,13 +2252,14 @@ impl ButteraugliReference {
         stop.check().map_err(ButteraugliError::Cancelled)?;
 
         if self.params.numerics() == crate::Numerics::LibjxlExact {
-            let result = crate::exact::compare_reference(
+            let result = crate::exact::compare_reference_mode(
                 &self.full.psycho,
                 &self.full.mask,
                 self.half.as_ref().map(|s| (&s.psycho, &s.mask)),
                 crate::exact::Input::Planar([r, g, b], stride),
                 &self.params,
                 &self.pool,
+                self.params.compute_diffmap(),
                 stop,
             )?;
             return Ok(result);
@@ -2264,6 +2275,128 @@ impl ButteraugliReference {
         let pool = &self.pool;
 
         let stop = stop.may_stop().then_some(stop);
+
+        if !self.params.compute_diffmap() {
+            // Score-only: same pipeline as the diffmap path, but the channel
+            // combination reduces row-by-row without materializing the
+            // full-resolution diffmap. Bit-identical scores — see
+            // combine_channels_and_reduce_score_only.
+            let (rfull, rsub) = maybe_join(
+                || -> Result<(PsychoImage, Image3F), enough::StopReason> {
+                    let xyb2 = linear_planar_to_xyb_butteraugli_stop(
+                        r,
+                        g,
+                        b,
+                        width,
+                        height,
+                        stride,
+                        intensity_target,
+                        pool,
+                        &stop,
+                    )?;
+                    let ps2 = separate_frequencies_owned(xyb2, pool, &stop)?;
+                    let mut block_diff_ac = match compute_psycho_diff_malta(
+                        full_psycho,
+                        &ps2,
+                        params.hf_asymmetry(),
+                        params.xmul(),
+                        pool,
+                        &stop,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ps2.recycle(pool);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = crate::mask::apply_mask_correction_precomputed_stop(
+                        full_mask,
+                        &ps2.hf,
+                        &ps2.uhf,
+                        Some(block_diff_ac.plane_mut(1)),
+                        pool,
+                        &stop,
+                    ) {
+                        ps2.recycle(pool);
+                        block_diff_ac.recycle(pool);
+                        return Err(e);
+                    }
+                    Ok((ps2, block_diff_ac))
+                },
+                || -> Result<Option<ImageF>, enough::StopReason> {
+                    match half_ref {
+                        Some(half) => {
+                            let (sub_r, sub_g, sub_b, sw, sh) =
+                                subsample_planar_rgb_2x(r, g, b, width, height, stride, pool);
+                            let sub_xyb_res = linear_planar_to_xyb_butteraugli_stop(
+                                &sub_r,
+                                &sub_g,
+                                &sub_b,
+                                sw,
+                                sh,
+                                sw,
+                                intensity_target,
+                                pool,
+                                &stop,
+                            );
+                            pool.put(sub_r);
+                            pool.put(sub_g);
+                            pool.put(sub_b);
+                            let sub_xyb = sub_xyb_res?;
+                            let sub_ps = separate_frequencies_owned(sub_xyb, pool, &stop)?;
+                            let dm_res = compute_diffmap_with_precomputed(
+                                &half.psycho,
+                                &sub_ps,
+                                &half.mask,
+                                params,
+                                pool,
+                                &stop,
+                            );
+                            sub_ps.recycle(pool);
+                            Ok(Some(dm_res?))
+                        }
+                        None => Ok(None),
+                    }
+                },
+            );
+            let (ps2, block_diff_ac) = match rfull {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Ok(Some(sub)) = rsub {
+                        sub.recycle(pool);
+                    }
+                    return Err(ButteraugliError::Cancelled(e));
+                }
+            };
+            let sub_diffmap = match rsub {
+                Ok(v) => v,
+                Err(e) => {
+                    ps2.recycle(pool);
+                    block_diff_ac.recycle(pool);
+                    return Err(ButteraugliError::Cancelled(e));
+                }
+            };
+            let reduced = crate::diff::combine_channels_and_reduce_score_only(
+                &full_mask.mask,
+                &full_psycho.lf,
+                &ps2.lf,
+                &block_diff_ac,
+                sub_diffmap.as_ref(),
+                params.xmul(),
+                stop,
+            );
+            ps2.recycle(pool);
+            block_diff_ac.recycle(pool);
+            if let Some(sub) = sub_diffmap {
+                sub.recycle(pool);
+            }
+            let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
+            return Ok(ButteraugliResult {
+                score,
+                pnorm_3,
+                diffmap: None,
+            });
+        }
 
         // Run full-res and half-res in parallel (shared pool via Mutex)
         let (rdiffmap, rsub) = maybe_join(
@@ -3388,9 +3521,13 @@ mod tests {
         let rgb2: Vec<u8> = rgb1.iter().map(|&v| v.saturating_add(5)).collect();
 
         // Compute using precomputed reference
-        let reference =
-            ButteraugliReference::new(&rgb1, width, height, ButteraugliParams::default())
-                .expect("should create reference");
+        let reference = ButteraugliReference::new(
+            &rgb1,
+            width,
+            height,
+            ButteraugliParams::default().with_compute_diffmap(true),
+        )
+        .expect("should create reference");
         let precomputed_result = reference.compare(&rgb2).expect("should compare");
 
         // Compute using new API

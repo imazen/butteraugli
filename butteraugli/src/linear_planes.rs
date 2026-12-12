@@ -913,7 +913,7 @@ impl core::fmt::Debug for Scorer {
 
 /// Strip config for the given mode — kept so the mapping onto the default
 /// API's [`ButteraugliStripConfig`] is one obvious line in
-/// `docs/MIGRATION_0.9.4.md`.
+/// `docs/MIGRATION_0.10.md`.
 impl From<StripMode> for ButteraugliStripConfig {
     fn from(mode: StripMode) -> Self {
         Self::with_halo_rows(mode.halo_rows)

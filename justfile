@@ -58,7 +58,6 @@ audit-cache-summary logs output +args="":
 # Cache parity in safe and existing opt-in allocation modes.
 audit-cache-test:
     cargo test -p butteraugli --test scratch_cache --features linear-planes
-    cargo test -p butteraugli --test scratch_cache --features linear-planes,unsafe-performance
 
 # Opt-in numerical-policy regression coverage (also runs in native/cross CI).
 exact-test:

@@ -317,6 +317,14 @@ fn exact_all_srgb_reference_ingresses_agree() {
 #[test]
 fn fast_outputs_match_frozen_main_bits() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
+    use archmage::SimdToken;
+
+    let _token_lock = archmage::testing::lock_token_testing();
+    // Workspace dependencies expose the V4 token even in a serial build
+    // without butteraugli's avx512 feature. The FIR V4 dispatch arms require
+    // both the crate feature and a CPU that can run them.
+    let fir_uses_v4 = cfg!(feature = "avx512") && archmage::X64V4Token::summon().is_some();
+    let params = ButteraugliParams::new().with_compute_diffmap(true);
     for (w, h, score, p3, map) in [
         (
             16,
@@ -339,23 +347,68 @@ fn fast_outputs_match_frozen_main_bits() {
             0x3ffe007b9806be00,
             0x931480216fd828ec,
         ),
+        // Wide enough to exercise the independent-lane convolution groups
+        // (8×8 at 96/97 px and 8×16 at 160/161 px), including odd-width tails.
+        (
+            96,
+            49,
+            0x400030b7a0000000,
+            0x3ffe4e630241d51d,
+            0x80bfbd3e9c5cbe3d,
+        ),
+        (
+            97,
+            49,
+            0x4000249ac0000000,
+            0x3ffe4ada44773c61,
+            0x5a59c2e83fac0a08,
+        ),
+        (
+            160,
+            49,
+            0x4000781ac0000000,
+            0x3ffe81f1e25d7bab,
+            0xf16700ee4d43356f,
+        ),
+        (
+            161,
+            49,
+            0x40008a58a0000000,
+            0x3ffe88df94a24b63,
+            0xe62fd170eb063e0c,
+        ),
     ] {
         // Use the same AVX2/FMA tier as the frozen capture on AVX-512 hosts too.
-        let _token_lock = archmage::testing::lock_token_testing();
         archmage::X64V4Token::dangerously_disable_token_process_wide(true).unwrap();
-        let (a, b) = pair(w, h);
-        let r = butteraugli(
-            Img::new(a, w, h).as_ref(),
-            Img::new(b, w, h).as_ref(),
-            &ButteraugliParams::new().with_compute_diffmap(true),
-        )
-        .unwrap();
-        let hash = map_hash(&map_bits(&r));
+        let r = compare_pair(w, h, &params);
         archmage::X64V4Token::dangerously_disable_token_process_wide(false).unwrap();
         assert_eq!(
-            (r.score.to_bits(), r.pnorm_3.to_bits(), hash),
+            (
+                r.score.to_bits(),
+                r.pnorm_3.to_bits(),
+                map_hash(&map_bits(&r))
+            ),
             (score, p3, map),
-            "{w}x{h}"
+            "{w}x{h} AVX2/FMA"
+        );
+        // The AVX2 and AVX-512 paths have the same frozen bits once rows are
+        // wide enough that their vector tails agree; the two smallest cases
+        // have different tier-specific boundary arithmetic on main, so pin
+        // each tier to its own main capture.
+        let expected = match (fir_uses_v4, w) {
+            (true, 16) => (0x3fff1e3e80000000, 0x3ffe785b33beedc9, 0xeb174259edc0b475),
+            (true, 17) => (0x3fff94eda0000000, 0x3ffe9d03f89508e5, 0x28bb52627d11681d),
+            _ => (score, p3, map),
+        };
+        let r = compare_pair(w, h, &params);
+        assert_eq!(
+            (
+                r.score.to_bits(),
+                r.pnorm_3.to_bits(),
+                map_hash(&map_bits(&r))
+            ),
+            expected,
+            "{w}x{h} automatic dispatch (AVX-512 FIR: {fir_uses_v4})"
         );
     }
 }

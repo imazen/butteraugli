@@ -1,21 +1,29 @@
-# butteraugli 0.9.4 — consumer inventory and optional migration
+# butteraugli 0.10.0 — breaking release: consumer inventory and migration
 
-Status: **0.9.4 is additive. Nothing here is required.** Every existing call
-site compiles and returns the same numbers on 0.9.4 as on 0.9.3. This document
-exists so the two repositories that path-patch butteraugli can decide, with the
-exact diff in front of them, whether to adopt the new `linear-planes` surface.
+Status: **0.10.0 is breaking.** It ships everything prepared for the
+never-published 0.9.4 line (which was skipped) plus three breaking changes.
+This document is the consumer-facing inventory of what breaks, what each
+consumer must do, and the (still optional) `linear-planes` migration
+proposals.
 
-Nothing in this file was applied to `jxl-encoder` or `zenmetrics` — those repos
-are outside this crate's boundary. The diffs below are proposals.
+Audited at butteraugli `perf/safe-parity` (0.10.0 line), 2026-12-12. Consumer
+call sites re-verified read-only against the branches listed in §2.4.
 
-Audited at butteraugli `main` (0.9.4 line), 2026-08-28.
+## 0. What breaks, and the required actions
 
----
+| break | who is affected | required action |
+|---|---|---|
+| `unsafe-performance` feature removed | callers listing it in `features` | delete the feature name. The crate now unconditionally forbids unsafe code. |
+| `forbid-unsafe` feature removed | nobody — it only ever existed in the unpublished 0.9.4 line | — |
+| `internals` feature removed | nobody external (audit §1.1) | use `linear-planes` or the default planar API |
+| `compare*` honours `compute_diffmap = false` | callers reading `result.diffmap` without opting in | set `.with_compute_diffmap(true)` — see §2 |
+
+None of the four breaks changes a single score or diffmap pixel.
 
 ## 1. What consumers actually import today
 
-Read-only grep of `~/work/zen/jxl-encoder`, `~/work/zen/zenmetrics` and
-`~/work/zen/zenpipe` for `use butteraugli` / `butteraugli::`.
+The consumer audit checked imports and Cargo feature declarations in
+`jxl-encoder`, `zenmetrics` and `zenpipe`.
 
 ### 1.1 The headline finding: nobody enables `internals`
 
@@ -58,7 +66,7 @@ one consumer, and it is in-repo. Nothing outside pins them.
 
 `zenmetrics`'s workspace dep already pins `0.9.4`, which does not exist on
 crates.io — that pin resolves only through the `[patch.crates-io]` path entry.
-Publishing 0.9.4 is what makes that manifest resolvable without the patch.
+Update the requirement to `0.10` before removing that patch.
 
 ### 1.3 Items imported
 
@@ -85,9 +93,51 @@ No consumer touches `blur::`, `consts::`, `image::`, `malta::`, `mask::`,
 
 ---
 
-## 2. What 0.9.4 adds
+## 2. What consumers must do for 0.10.0
 
-Two things, both additive:
+### 2.1 Version requirement
+
+All version pins need bumping: `0.9` / `0.9.2` / `0.9.4` → `0.10`. The
+`zenmetrics` workspace pin of the never-published `0.9.4` resolves unpatched
+only once `0.10` is on crates.io **and** the pin is raised to `0.10` — the
+`[patch.crates-io]` path entry stays necessary until then.
+
+### 2.2 Feature flags
+
+Delete `unsafe-performance` / `forbid-unsafe` / `internals` from any
+`features` list. The 2026-12-12 static check of the jxl-encoder adaptive-RDO
+branches (§2.4) found none of them enabling any of the three — the hits for
+`internals` in those repos are `butteraugli-gpu`'s own same-named feature and
+jxl-encoder's internal `__internals`, both unrelated to this crate.
+
+### 2.3 `compute_diffmap` audit
+
+Anywhere a warm `ButteraugliReference` comparison's `diffmap` is read, the
+params must opt in. Every consumer site already does (§5) — but any *new*
+call site written against the old always-`Some` behaviour will silently get
+`None`. The failure mode is loud at runtime (`None` unwrap / missing heatmap),
+not silent numeric corruption.
+
+### 2.4 Verified jxl-encoder upgrade
+
+Raise the `butteraugli` requirements in `jxl-encoder/Cargo.toml` and
+`zenjxl-tuning-runner/Cargo.toml` to `0.10`. Point the workspace patch at the
+same candidate revision until the crate is published, then remove the patch.
+Five revisions built successfully and produced byte-identical encodes on
+three inputs each against their previous pin.
+
+### 2.5 What 0.10.0 adds beyond the breaks
+
+Everything prepared for the 0.9.4 line ships here: the `linear-planes`
+feature, `compare_linear_planar_with_stop`, memory introspection and scratch
+budgets, the warm-ref peak-heap fix, cancellation polling, the optional
+`zenpsy` adapter (crates.io `zenpsy-api` 0.1 frames over `zenpixels` 0.6) and
+the `jxl-xyb` bridge, plus the safe-parity performance rework — same or better
+than the `baa8655` `unsafe-performance` build in 7 of 8 benchmark cells, with the
+remaining cell (rayon 1920x1080 one-shot) documented in
+`benchmarks/safe_parity_2026-12-11.md`. Scores are bit-identical throughout.
+
+Two things, both additive, came in with the 0.9.4 line specifically:
 
 1. **`ButteraugliReference::compare_linear_planar_with_stop`** — in the default
    surface. Completes the `*_with_stop` family; the planar path was the only
@@ -120,7 +170,7 @@ trait.
 --- a/jxl-encoder/Cargo.toml
 +++ b/jxl-encoder/Cargo.toml
 -butteraugli = { version = "0.9", optional = true }
-+butteraugli = { version = "0.9.4", optional = true, features = ["linear-planes"] }
++butteraugli = { version = "0.10", optional = true, features = ["linear-planes"] }
 ```
 
 ### 3.1 `set_reference`
@@ -225,13 +275,11 @@ suite.
 +            return Ok(BackendCompareResult { score: scores.max_norm });
 ```
 
-Note one behaviour difference to be aware of in this path: the default API's
-`ButteraugliReference::compare_*` returns `Some(diffmap)` **regardless** of
-`compute_diffmap` (see §5). `Scorer::score` honours the documented contract and
-returns `None` unless `with_diffmap(true)` was set — which the `set_reference`
-diff above does. If jxl-encoder ever built the backend without
-`with_compute_diffmap(true)` and still relied on the diffmap coming back, that
-would surface here as a caught `InvalidInput` rather than silently working.
+Note that as of 0.10.0 the default API's `ButteraugliReference::compare_*`
+also honours `compute_diffmap` (§5), so both surfaces behave the same way:
+`None` unless opted in. Any call site relying on the pre-0.10 always-`Some`
+behaviour without `.with_compute_diffmap(true)` gets `None` now — the
+`set_reference` diff above opts in, which the buttloop requires.
 
 ### 3.4 What must NOT change
 
@@ -272,8 +320,8 @@ Two changes are worth making, both trivial:
 ```
 
 `zenmetrics-cli` pins `0.9.2` directly instead of using the workspace dep at
-`0.9.4`; cargo unifies them today only because the `[patch.crates-io]` path
-entry overrides both. Once 0.9.4 is on crates.io, the workspace dep is the
+`0.10`; cargo unifies them today only because the `[patch.crates-io]` path
+entry overrides both. Once 0.10 is on crates.io, the workspace dep is the
 honest declaration.
 
 ```diff
@@ -281,7 +329,7 @@ honest declaration.
 +++ b/Cargo.toml
  # butteraugli: the local sibling ... 
 -butteraugli  = { path = "../../butteraugli/butteraugli" }
-+# (drop the [patch.crates-io] entry once 0.9.4 is published)
++# (drop the [patch.crates-io] entry once 0.10 is published)
 ```
 
 `butteraugli-gpu`'s CPU-parity examples and tests (`parity_vs_cpu.rs`,
@@ -296,31 +344,42 @@ follow-up, not a migration.
 
 ---
 
-## 5. Discrepancy found during the audit (not fixed here)
+## 5. `compute_diffmap` — resolved in 0.10.0
 
 `ButteraugliResult::diffmap` is documented as "only present if
-`compute_diffmap` was true". That holds for the free functions
-(`butteraugli`, `butteraugli_linear`, `butteraugli_strip`), but **not** for the
-warm-reference methods: `ButteraugliReference::compare*` returns
-`Some(diffmap)` unconditionally (`precompute.rs:1062`, `precompute.rs:1263`).
-Callers that pass `compute_diffmap = false` to a `ButteraugliReference` are
-paying for a full `width * height * 4 B` diffmap allocation they did not ask
-for and are being handed it anyway.
+`compute_diffmap` was true". In 0.9.3 that held for the free functions but
+**not** for the warm-reference methods: `ButteraugliReference::compare*` built
+and returned `Some(diffmap)` unconditionally, so score-only callers paid for a
+full `width * height * 4 B` allocation they never asked for.
 
-This is a documentation-vs-behaviour mismatch in the default API. It is left
-untouched in 0.9.4 — changing the behaviour would be a silent break for any
-caller relying on the diffmap being present, and correcting the doc is a
-maintainer call. `linear_planes::Scorer` honours the documented contract on its
-own surface (it drops the diffmap when `with_diffmap(false)`), so the new API
-is self-consistent either way. Flagged for the maintainer to decide.
+**0.10.0 implements the documented contract.** `compare`, `compare_linear`,
+`compare_srgb`, `compare_linear_imgref` and `compare_linear_planar` (plus
+their `_with_stop` variants) now return `diffmap: None` when the flag is
+false, and skip the full-resolution diffmap allocation entirely — the channel
+combination reduces row-by-row instead. Scores and `pnorm_3` are bit-identical
+to the diffmap-producing calls in both numerics modes
+(`tests/diffmap_contract.rs`). The map-producing buffer/lending variants
+(`compare_linear_planar_into`, `compare_linear_planes_with*`,
+`compare_region_linear_planes_with*`) still always produce a map — lending a
+map is their purpose.
+
+**Required consumer action:** anywhere a `ButteraugliReference` is built and
+`result.diffmap` is read, `.with_compute_diffmap(true)` must be set on the
+params. Audit of the adaptive-RDO consumer branches (2026-12-12, read-only):
+every diffmap consumer already sets it —
+`perceptual_backend.rs` (2 sites), `ssim2_rdo.rs`, `tile_distmap.rs` — so no
+jxl-encoder call site needs a code change, only the version bump in §2.4.
 
 ---
 
-## 6. `internals` — status
+## 6. `internals` — removed in 0.10.0
 
-`internals` is unchanged and still exports the same seven modules. It is now
-documented as unstable with no compatibility promise, and `CHANGELOG.md`
-carries it under `QUEUED BREAKING CHANGES` for a future major.
+`internals` is gone, along with the seven implementation-detail modules it
+exported (`blur`, `consts`, `image`, `malta`, `mask`, `opsin`, `psycho` — ~125
+public items). The audit in §1.1 found zero external consumers; the only
+in-repo consumer (`butteraugli-bench`) now uses a `#[doc(hidden)]`
+crate-private `__bench` surface that is not part of the public API and carries
+no compatibility promise.
 
 If you are reaching for `internals` to score planar linear-light data, use
 `linear-planes` instead — that is the entire reason it exists.

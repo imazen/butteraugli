@@ -1,18 +1,23 @@
-# Release 0.9.4 — checklist and maintainer steps
+# Release 0.10.0 — checklist and maintainer steps
 
-`0.9.4` has been prepared but **not** released. Everything a non-maintainer can
-do is done and verified; the four steps that need the maintainer (tag, GitHub
-release, publish, consumer unpinning) are in §3.
+**Superseded framing, kept for the checklist:** this document was prepared for
+`0.9.4`, which was never published — the release line jumped straight to
+**0.10.0** because the breaking cleanup (feature removals, `internals` removal,
+the `compute_diffmap` contract) could not ship in a 0.9.x release. The
+verification tables in §2 below were captured for the 0.9.4 candidate on
+aarch64-apple-darwin at `717c911c`; the 0.10.0 verification evidence lives in
+the 0.10.0 PR body and `benchmarks/`. The maintainer-only steps in §3
+apply to 0.10.0. §2.3's semver-checks analysis is superseded by
+the 0.10.0 `cargo semver-checks` run against published 0.9.3.
 
-Prepared 2026-08-28 against `main`. Latest published version: **0.9.3**
-(crates.io + GitHub release `v0.9.3`). The in-tree workspace version has been
-`0.9.4` since 3e41f32 and has never been published.
+Prepared 2026-08-28 against `main`; reframed 2026-12-12. Latest published
+version: **0.9.3** (crates.io + GitHub release `v0.9.3`).
 
 ---
 
-## 1. What ships in 0.9.4
+## 1. What shipped in the 0.9.4 candidate (now part of 0.10.0)
 
-See `CHANGELOG.md` `## [0.9.4] - unreleased` for the full list. The
+See `CHANGELOG.md` `## [0.10.0] - unreleased` for the full list. The
 release-shaped summary:
 
 - **New:** the `linear-planes` cargo feature — `butteraugli::linear_planes`, a
@@ -119,7 +124,7 @@ recommends:
    promise, and the 2026-08-28 audit of every repo that path-patches this crate
    (`jxl-encoder`, `zenmetrics`, `zenpipe`) found **zero** external consumers of
    it — the only `features = ["internals"]` anywhere is this repo's own
-   `butteraugli-bench` (`docs/MIGRATION_0.9.4.md` §1.1). Cost: a caller who
+   `butteraugli-bench` (`docs/MIGRATION_0.10.md` §1.1). Cost: a caller who
    *did* pin `internals` and use those consts gets a compile error on a patch
    bump. Nobody is known to be that caller.
 2. **Restore the three consts under `internals`, `#[deprecated]`.** Makes
@@ -179,63 +184,18 @@ therefore the easiest to tag ahead of.
 
 ---
 
-## 3. Maintainer steps — NOT done here
+## 3. Maintainer release checklist
 
-These were deliberately not performed. The global rules forbid publishing, and
-tagging/releasing is a maintainer decision.
-
-1. **Decide the `internals` semver question** (§2.3). If option 2 or 3, do that
-   first; the rest of this list assumes option 1 and version `0.9.4`.
-
-2. **Re-read the READMEs before publishing.** `README.crates.md` is what
-   crates.io shows (`readme = "../README.crates.md"`). Confirm the new
-   "Planar linear-light input" section reads the way you want it to. The global
-   rule is explicit: no publish without the author verifying the README.
-
-3. **Confirm CI is green on the exact commit you will tag**, on every platform
-   including `windows-11-arm`, `macos-26-intel` and `i686-unknown-linux-gnu`.
-   Do not tag ahead of a running job.
-
-4. **Set the release date in `CHANGELOG.md`.** Change
-   `## [0.9.4] - unreleased` to `## [0.9.4] - YYYY-MM-DD`, leave
-   `## [Unreleased]` with its `QUEUED BREAKING CHANGES` section in place
-   (that section persists across patch releases and only clears when the
-   breaking release ships). Commit and push; re-check CI.
-
-5. **Tag, release, then publish — in that order, stopping at any failure:**
-
-   ```bash
-   git tag v0.9.4                       # must match the version being published
-   git push origin v0.9.4
-   gh release create v0.9.4 --title "v0.9.4" --generate-notes
-   cargo publish -p butteraugli
-   ```
-
-   A crate on crates.io without a GitHub release page is not acceptable; a bare
-   tag is not a release. If any step fails, stop and fix before the next.
-
-6. **`butteraugli-cli`** is versioned in lockstep (workspace version `0.9.4`)
-   and depends on `butteraugli = "0.9.4"`, so it can only be published *after*
-   the library lands on crates.io. CI's "Check CLI packaging" step is
-   `continue-on-error: true` for exactly this reason. Decide whether to publish
-   it; if so, repeat step 5 for `butteraugli-cli` after the library is live.
-
-7. **Unpin the consumers.** Once 0.9.4 is on crates.io:
-   - `zenmetrics/Cargo.toml` — drop the `[patch.crates-io] butteraugli = { path = ... }`
-     entry; the workspace dep already says `0.9.4`.
-   - `zenmetrics/crates/zenmetrics-cli/Cargo.toml` — `butteraugli = { version = "0.9.2" }`
-     → `{ workspace = true }`.
-   - `jxl-encoder/Cargo.toml` — drop the `butteraugli = { path = ... }` patch;
-     `jxl-encoder/jxl-encoder/Cargo.toml` says `version = "0.9"`, which resolves.
-   - `jxl-encoder/zenjxl-tuning-runner/Cargo.toml` — `0.9.2` → `0.9.4`.
-
-   These are edits in *other* repositories and were not made here. The exact
-   diffs are in `docs/MIGRATION_0.9.4.md` §4.
-
-8. **Optional, separate from the release:** the `linear_planes` migration for
-   `jxl-encoder`'s `CpuButteraugliBackend`, diffed out in
-   `docs/MIGRATION_0.9.4.md` §3. Purely optional — 0.9.4 is additive and the
-   existing call sites keep working unchanged.
+1. Review `README.md` and the packaged `README.crates.md`. Get explicit
+   maintainer approval before publishing.
+2. Set the date on the `[0.10.0]` heading in `CHANGELOG.md`. Commit the
+   release notes and wait for CI on that commit.
+3. Push the `v0.10.0` tag and wait for the release workflow to pass.
+4. Create the GitHub release with the 0.10.0 changelog entry, then publish
+   `butteraugli`. If publishing `butteraugli-cli`, wait until its matching
+   library dependency is available on crates.io.
+5. Raise downstream version requirements to `0.10` and remove temporary
+   patches as described in [the migration guide](MIGRATION_0.10.md).
 
 ---
 
