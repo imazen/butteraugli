@@ -73,8 +73,6 @@ See [parity and performance](benchmarks/libjxl-exact.md).
 For one reference and many candidates, use `ButteraugliReference` or the
 `linear-planes` feature's `ScorerBuilder`: both reuse reference-side analysis.
 Scratch-cache settings change allocation behavior, not scores or diffmap pixels.
-The cache API and automatic policy below are part of **unreleased 0.9.4**
-([review PR](https://github.com/imazen/butteraugli/pull/17)).
 
 | Choice | API | Speed and RAM characteristics |
 |---|---|---|
@@ -110,10 +108,8 @@ cache bookkeeping. Budget each concurrent reference separately. Use
 accounting, `memory_bytes()` / `precompute_bytes()` to inspect retained storage,
 and `shrink_to_fit()` to release idle scratch between batches.
 
-The automatic policy is a bounded starting point, not a claim of optimal speed.
-Quiet-host tuning is deferred; the
-[configuration record](https://github.com/imazen/butteraugli/blob/scratch-cache-budget/benchmarks/cache_tuning_2026-10-12.md)
-labels the earlier busy-host measurements as exploratory.
+The automatic policy is a bounded starting point, not a claim of optimal speed;
+see the [configuration record](https://github.com/imazen/butteraugli/blob/main/benchmarks/cache_tuning_2026-10-12.md).
 
 ## What is butteraugli?
 
@@ -356,6 +352,8 @@ re-allocation on the next `compare`, no loss of the warm-reference speedup);
 strip comparison will follow (subsequent `compare_strip*` calls then return
 `InvalidParameter`).
 
+**Scoring a region against a cached parent.** `ButteraugliReference::compare_region_linear_planes_with` scores a candidate against zero-copy slices of the parent's cached frequency/mask planes. It requires an in-bounds region at least 8×8 and, for a multiresolution parent, an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent region calls do not use the parent scratch pool. Region filtering uses local boundaries, so results differ from fresh reference-crop preparation and from cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
+
 **Strip mode for very large images.** The strip API bounds peak memory by walking
 the image in horizontal strips, at equivalent wall time:
 
@@ -418,8 +416,8 @@ comparison to bail:
 ```toml
 [dependencies]
 butteraugli = "0.9.4"
-enough = "0.4.4"          # only if you name the Stop trait directly
-almost-enough = "0.4.4"   # the Stopper / SyncStopper cancellation tokens
+enough = "0.4"            # only if you name the Stop trait directly
+almost-enough = "0.4"     # the Stopper / SyncStopper cancellation tokens
 ```
 
 ```rust
@@ -593,19 +591,11 @@ Provide RGB input unless using the opt-in `jxl-xyb` bridge. That bridge
 reconstructs raw Butteraugli absorbances algebraically, then applies dynamic
 adaptation. It accepts standardized XYB, after undoing encoder-specific scaling.
 
-`ButteraugliReference::compare_region_linear_planes_with` scores a candidate
-against zero-copy slices of the parent's cached frequency/mask planes. It
-requires an in-bounds region at least 8×8 and, for a multiresolution parent,
-an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent
-region calls do not use the parent scratch pool. Region filtering uses local
-boundaries, so results differ from fresh reference-crop preparation and from
-cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
-
 
 ## References
 
 - [JPEG XL reference implementation (libjxl)](https://github.com/libjxl/libjxl) — canonical source for butteraugli
-- [Butteraugli theory paper](https://github.com/google/butteraugli/blob/master/doc/butteraugli-theory.pdf)
+- [Original google/butteraugli repository](https://github.com/google/butteraugli) (archived)
 
 This crate ports from libjxl's `lib/extras/butteraugli.cc`, where butteraugli
 development continued after the original

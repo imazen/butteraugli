@@ -77,6 +77,7 @@
 //! - <https://github.com/google/butteraugli>
 //! - <https://github.com/libjxl/libjxl>
 
+#![cfg_attr(not(feature = "unsafe-performance"), forbid(unsafe_code))]
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 // `(a + b) * 0.5` is the literal libjxl formula at every site that trips this
