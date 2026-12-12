@@ -143,7 +143,7 @@ impl BufferPool {
             drop(pool); // release lock before potential realloc
             buf.truncate(needed);
             if buf.len() < needed {
-                #[cfg(feature = "unsafe-performance")]
+                #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
                 #[allow(clippy::uninit_vec)]
                 {
                     buf.reserve(needed - buf.len());
@@ -151,13 +151,13 @@ impl BufferPool {
                     // Callers (from_pool_dirty) overwrite all data before reading.
                     unsafe { buf.set_len(needed) };
                 }
-                #[cfg(not(feature = "unsafe-performance"))]
+                #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
                 buf.resize(needed, 0.0);
             }
             buf
         } else {
             drop(pool); // release lock before allocation
-            #[cfg(feature = "unsafe-performance")]
+            #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
             #[allow(clippy::uninit_vec)]
             {
                 let mut buf = Vec::with_capacity(needed);
@@ -166,7 +166,7 @@ impl BufferPool {
                 unsafe { buf.set_len(needed) };
                 buf
             }
-            #[cfg(not(feature = "unsafe-performance"))]
+            #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
             {
                 vec![0.0; needed]
             }
@@ -391,7 +391,7 @@ impl ImageF {
     pub(crate) fn new_uninit(width: usize, height: usize) -> Self {
         let stride = (width + 15) & !15;
         let needed = stride * height;
-        #[cfg(feature = "unsafe-performance")]
+        #[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
         let data = {
             let mut buf = Vec::with_capacity(needed);
             // SAFETY: f32 has no validity invariant beyond being initialized memory.
@@ -403,7 +403,7 @@ impl ImageF {
             }
             buf
         };
-        #[cfg(not(feature = "unsafe-performance"))]
+        #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
         let data = vec![0.0; needed];
         Self {
             data: PlaneStorage::Owned(data),
@@ -920,7 +920,7 @@ mod tests {
         let fresh = pool.take(4);
         assert_eq!(fresh.len(), 4);
         assert_eq!(fresh.capacity(), 4);
-        #[cfg(not(feature = "unsafe-performance"))]
+        #[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
         assert_eq!(fresh, vec![0.0; 4]);
     }
 

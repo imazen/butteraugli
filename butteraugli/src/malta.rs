@@ -22,7 +22,7 @@ use enough::Stop;
 ///
 /// With `unsafe-performance`: unchecked access (caller must pre-validate range).
 /// Without: normal bounds-checked indexing.
-#[cfg(feature = "unsafe-performance")]
+#[cfg(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn data_at(data: &[f32], idx: usize) -> f32 {
@@ -30,7 +30,7 @@ fn data_at(data: &[f32], idx: usize) -> f32 {
     unsafe { *data.get_unchecked(idx) }
 }
 
-#[cfg(not(feature = "unsafe-performance"))]
+#[cfg(not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))))]
 #[inline]
 fn data_at(data: &[f32], idx: usize) -> f32 {
     data[idx]
@@ -51,7 +51,7 @@ fn data_at(data: &[f32], idx: usize) -> f32 {
         target_arch = "aarch64",
         target_arch = "wasm32"
     ),
-    feature = "unsafe-performance"
+    all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))
 ))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
@@ -66,7 +66,7 @@ fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
         target_arch = "aarch64",
         target_arch = "wasm32"
     ),
-    not(feature = "unsafe-performance")
+    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))
 ))]
 #[inline]
 fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
@@ -84,7 +84,7 @@ fn load_8(data: &[f32], start: usize) -> &[f32; 8] {
 #[cfg(all(
     target_arch = "x86_64",
     feature = "avx512",
-    feature = "unsafe-performance"
+    all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))
 ))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
@@ -96,7 +96,7 @@ fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
 #[cfg(all(
     target_arch = "x86_64",
     feature = "avx512",
-    not(feature = "unsafe-performance")
+    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe")))
 ))]
 #[inline]
 fn load_16(data: &[f32], start: usize) -> &[f32; 16] {
