@@ -305,7 +305,66 @@ fn shared_metric_prepared_and_region_contracts() {
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_metric(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_regions(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_resource_plan(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared_resource_plan(
+            &metric, &p,
+        ));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_region_resource_plan(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_erased_resource_plan(metric, &p));
     }
+}
+
+#[test]
+fn butteraugli_resource_plan_honors_single_res_numerics_layout_and_maps() {
+    let planar = FrameSpec::planar_linear_rgb_f32(256, 192);
+    let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
+
+    let multi = ButteraugliMetric::default();
+    let single =
+        ButteraugliMetric::with_params(ButteraugliParams::default().with_single_resolution(true));
+    let exact = ButteraugliMetric::with_params(
+        ButteraugliParams::default().with_numerics(Numerics::LibjxlExact),
+    );
+
+    let p_multi = plan_prepare(&multi, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_single = plan_prepare(&single, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_exact = plan_prepare(&exact, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_packed = plan_prepare(&multi, &ResourceQuery::new(packed)).unwrap();
+
+    // single_resolution drops the half-res pyramid level.
+    assert!(
+        p_single.retained().host().estimate_bytes().unwrap()
+            < p_multi.retained().host().estimate_bytes().unwrap()
+    );
+    // LibjxlExact charges extra half-res / FIR scratch in prepare_peak.
+    assert!(
+        p_exact.prepare_peak().host().upper_bound_bytes().unwrap()
+            > p_multi.prepare_peak().host().upper_bound_bytes().unwrap()
+    );
+    // Packed RGB8 adds unpack scratch on top of zero-copy linear planar.
+    assert!(
+        p_packed.prepare_peak().host().estimate_bytes().unwrap()
+            > p_multi.prepare_peak().host().estimate_bytes().unwrap()
+    );
+
+    // Owned vs lending map output accounting.
+    let map_owned = plan_score(
+        &multi,
+        &ResourceQuery::new(planar.clone()).with_map(ButteraugliMetric::MAP_KEY),
+    )
+    .unwrap();
+    let map_lend = plan_score(
+        &multi,
+        &ResourceQuery::new(planar)
+            .with_map(ButteraugliMetric::MAP_KEY)
+            .with_lending(),
+    )
+    .unwrap();
+    assert_eq!(
+        map_owned.output().host().estimate_bytes(),
+        Some(256 * 192 * 4)
+    );
+    assert_eq!(map_lend.output().host().estimate_bytes(), Some(0));
 }
 
 #[test]
