@@ -128,8 +128,9 @@ directly, with no interleave step.
 `1.0` are accepted and map proportionally above `intensity_target`. For HDR,
 scale your linear data so `1.0` is the mastering/display peak and set
 `.with_intensity_target(peak_nits)`. The sRGB u8 path decodes with the sRGB EOTF
-to linear before the same scaling. Negative values are clamped to `0.0` inside
-the opsin stage; NaN/Inf inputs are rejected with
+to linear before the same scaling. Post-matrix opsin absorbances are clamped to
+libjxl's positive minimum biases (raw negative RGB inputs are not individually
+clamped to `0.0`); NaN/Inf inputs are rejected with
 `ButteraugliError::NonFiniteResult`.
 
 ### From a flat `Vec<u8>` of RGB bytes
@@ -301,12 +302,11 @@ the halo overlap via `ButteraugliStripConfig::with_halo_rows`
 
 ### Cooperative cancellation
 
-Every slow entry point has a `*_with_stop` twin that takes a trailing `stop:
-&dyn enough::Stop` token. The token is polled at the outermost per-scale boundary
-(one-shot) and once per strip at the top of the strip loop — never inside the
-per-pixel opsin / blur / Malta / masking kernels — so a cancellation is honored
-at scale / strip granularity with zero hot-loop overhead. When the token fires,
-the call returns `Err(ButteraugliError::Cancelled(reason))`.
+The comparison methods below take a trailing `&dyn enough::Stop` token.
+They check it before expensive input preparation, between pipeline stages, at
+strip boundaries, and at row intervals inside image-processing kernels. Passing
+`enough::Unstoppable` skips the kernel polling. A stop returns
+`Err(ButteraugliError::Cancelled(reason))`.
 
 | Non-cancellable | Cancellable twin |
 |-----------------|------------------|
@@ -316,6 +316,7 @@ the call returns `Err(ButteraugliError::Cancelled(reason))`.
 | `butteraugli_linear_strip` | `butteraugli_linear_strip_with_stop` |
 | `ButteraugliReference::compare` | `compare_with_stop` |
 | `ButteraugliReference::compare_linear` | `compare_linear_with_stop` |
+| `ButteraugliReference::compare_linear_planar` | `compare_linear_planar_with_stop` |
 | `ButteraugliReference::compare_srgb` | `compare_srgb_with_stop` |
 | `ButteraugliReference::compare_linear_imgref` | `compare_linear_imgref_with_stop` |
 | `ButteraugliReference::compare_strip` | `compare_strip_with_stop` |
@@ -422,7 +423,7 @@ select `ButteraugliParams::new().with_numerics(Numerics::LibjxlExact)`
 (or `linear_planes::ScorerBuilder::with_numerics`). Exact uses the pinned
 AVX2 oracle's arithmetic on every SIMD tier and always uses FIR, including
 with `iir-blur`. It costs more CPU time; last bits can still differ from C++.
-See [parity and performance](benchmarks/libjxl-exact.md).
+See [parity and performance](https://github.com/imazen/butteraugli/blob/main/benchmarks/libjxl-exact.md).
 
 ## Progress and cancellation
 

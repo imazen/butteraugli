@@ -54,8 +54,9 @@
 //! convention used by libjxl's `butteraugli_main`). Linear values above
 //! `1.0` are accepted and map above `intensity_target` nits; for HDR
 //! content, scale your data so `1.0` is the mastering/display peak and set
-//! `intensity_target` to that peak in nits. Negative values are clamped to
-//! `0.0` inside the opsin stage; NaN/Inf inputs are rejected with
+//! `intensity_target` to that peak in nits. Post-matrix opsin absorbances are
+//! clamped to libjxl's positive minimum biases (raw negative RGB inputs are not
+//! individually clamped to `0.0`); NaN/Inf inputs are rejected with
 //! [`ButteraugliError::NonFiniteResult`].
 //!
 //! ## Features
@@ -779,11 +780,10 @@ pub fn butteraugli(
 /// Like [`butteraugli`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once at the outermost per-scale boundary of the core
-/// compute (before any of the multi-scale processing blocks run); the
-/// per-pixel kernels are never interrupted mid-scale. If the token signals a
-/// stop, returns [`ButteraugliError::Cancelled`] carrying the
-/// [`enough::StopReason`].
+/// `stop` is checked before input conversion, between pipeline stages, and at
+/// 64-row intervals inside the image-processing stages (never inside per-pixel
+/// inner loops). If the token signals a stop, returns
+/// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
 /// what [`butteraugli`] does — it is zero-cost).
@@ -869,8 +869,10 @@ pub fn butteraugli_with_stop(
 /// **Scaling contract:** linear `1.0` maps to
 /// [`ButteraugliParams::intensity_target`] nits (default `80.0` = SDR).
 /// Values above `1.0` are accepted and map proportionally above
-/// `intensity_target`; negatives are clamped to `0.0` in the opsin stage;
-/// NaN/Inf pixels are rejected with [`ButteraugliError::NonFiniteResult`].
+/// `intensity_target`; post-matrix opsin absorbances are clamped to libjxl's
+/// positive minimum biases (raw negative RGB values are not individually
+/// clamped to `0.0`); NaN/Inf pixels are rejected with
+/// [`ButteraugliError::NonFiniteResult`].
 /// For HDR, scale your data so `1.0` is the mastering/display peak and set
 /// `intensity_target` to that peak in nits.
 ///
@@ -902,11 +904,10 @@ pub fn butteraugli_linear(
 /// Like [`butteraugli_linear`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once at the outermost per-scale boundary of the core
-/// compute (before any of the multi-scale processing blocks run); the
-/// per-pixel kernels are never interrupted mid-scale. If the token signals a
-/// stop, returns [`ButteraugliError::Cancelled`] carrying the
-/// [`enough::StopReason`].
+/// `stop` is checked before input conversion, between pipeline stages, and at
+/// 64-row intervals inside the image-processing stages (never inside per-pixel
+/// inner loops). If the token signals a stop, returns
+/// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
 /// what [`butteraugli_linear`] does — it is zero-cost).

@@ -46,7 +46,8 @@
 //! `butteraugli_main` uses. Values above `1.0` are accepted and map above the
 //! intensity target; for HDR content scale your planes so `1.0` is the
 //! mastering/display peak and set the intensity target to that peak in nits.
-//! Negative values are clamped to `0.0` inside the opsin stage.
+//! Post-matrix opsin absorbances are clamped to libjxl's positive minimum
+//! biases (raw negative RGB inputs are not individually clamped to `0.0`).
 //!
 //! # Usage
 //!
@@ -546,8 +547,8 @@ impl ScorerBuilder {
     }
 
     /// Produce [`Scores::diffmap`] on every score call. Default `false`
-    /// (cheaper — the internal diffmap is still built and reduced, but is
-    /// freed rather than copied out).
+    /// (cheaper — whole-image comparisons stream the score reduction without
+    /// allocating a full-resolution diffmap).
     #[must_use]
     pub fn with_diffmap(mut self, diffmap: bool) -> Self {
         self.diffmap = diffmap;
@@ -748,10 +749,10 @@ impl Scorer {
 
     /// Cancellable [`Scorer::score`].
     ///
-    /// `stop` is polled at the outermost per-scale boundary in whole-image
-    /// mode and once per strip in strip mode — before any per-pixel work in
-    /// each case. A cancelled token returns
-    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] costs nothing.
+    /// `stop` is polled before input preparation, between pipeline stages,
+    /// at each strip boundary in strip mode, and every 64 rows inside kernel
+    /// passes. A cancelled token returns [`ButteraugliError::Cancelled`].
+    /// [`enough::Unstoppable`] costs nothing.
     ///
     /// # Errors
     /// As [`Scorer::score`], plus [`ButteraugliError::Cancelled`].

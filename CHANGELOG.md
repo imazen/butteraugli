@@ -257,15 +257,20 @@ and invisible to semver-checks; it is listed above.
 
 ### Fixed
 
+- Reject overflowing scores and p-norms, return a stride error for undersized
+  planar strides, and report both sizes on reference dimension mismatches.
+- Keep the half-resolution sampling phase aligned when a strip uses an odd
+  halo. Early cancellation skips input conversion, and a cancelled comparison
+  returns completed scratch buffers to the cache.
+- Retain packed sRGB bytes in `ButteraugliReference::from_srgb` and eliminate
+  the duplicate source allocation in `from_linear`.
+- Honor the `avx512` feature in published dependency metadata and include
+  the license in the CLI package.
+
 - `ButteraugliReference::estimated_planar_peak_bytes` now charges a documented
-  1/8 concurrency headroom on its plane-scratch term. heaptrack measurements
-  (`benchmarks/ram_audit_2026-12-12.md`) showed the old envelope
-  under-estimating saturated multi-threaded comparisons by up to 4% at
-  2048x2048 (thread-count-dependent plane liveness the nominal count cannot
-  see). Post-fix the envelope never under-estimates in any measured cell and
-  stays within 10% of measured at the saturated worst-case planar comparisons
-  it is calibrated for. Scores and runtime behavior are unchanged; only the
-  reported estimate rises.
+  1/8 concurrency margin on its plane-scratch term. The
+  [RAM audit](benchmarks/ram_audit_2026-12-12.md) reports process-wide peaks,
+  including caller-owned inputs. The estimate covers library-owned storage.
 - Align AVX-512 Malta helper gates with the dispatch feature so no-default
   builds pass strict unused-code linting.
 - Classify subminimum and invalid adapter regions as input errors.

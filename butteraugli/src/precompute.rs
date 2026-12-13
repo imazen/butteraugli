@@ -1013,10 +1013,11 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare`].
     ///
-    /// `stop` is checked once at the outermost per-scale boundary of the
-    /// warm-reference compute, before any per-pixel work; a cancelled token
-    /// returns [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes
-    /// this behave identically to [`Self::compare`] at zero cost.
+    /// `stop` is checked before input conversion / finiteness checks, between
+    /// pipeline stages, and at 64-row intervals inside kernel passes; a
+    /// cancelled token returns [`ButteraugliError::Cancelled`].
+    /// [`enough::Unstoppable`] makes this behave identically to [`Self::compare`]
+    /// at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare`], plus [`ButteraugliError::Cancelled`] if `stop`
@@ -1058,10 +1059,10 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_linear`].
     ///
-    /// `stop` is checked once at the outermost per-scale boundary of the
-    /// warm-reference compute, before any per-pixel work; a cancelled token
-    /// returns [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes
-    /// this behave identically to [`Self::compare_linear`] at zero cost.
+    /// `stop` is checked before finiteness checks, between pipeline stages,
+    /// and at 64-row intervals inside kernel passes; a cancelled token returns
+    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes this
+    /// behave identically to [`Self::compare_linear`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_linear`], plus [`ButteraugliError::Cancelled`] if
@@ -1147,11 +1148,10 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_linear_planar`].
     ///
-    /// `stop` is checked once at the outermost per-scale boundary of the
-    /// warm-reference compute, before any per-pixel work; a cancelled token
-    /// returns [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes
-    /// this behave identically to [`Self::compare_linear_planar`] at zero
-    /// cost.
+    /// `stop` is checked before finiteness checks, between pipeline stages,
+    /// and at 64-row intervals inside kernel passes; a cancelled token returns
+    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes this
+    /// behave identically to [`Self::compare_linear_planar`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_linear_planar`], plus [`ButteraugliError::Cancelled`]
@@ -1602,10 +1602,10 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_srgb`].
     ///
-    /// `stop` is checked once at the outermost per-scale boundary of the
-    /// warm-reference compute, before any per-pixel work; a cancelled token
-    /// returns [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes
-    /// this behave identically to [`Self::compare_srgb`] at zero cost.
+    /// `stop` is checked before input conversion, between pipeline stages, and
+    /// at 64-row intervals inside kernel passes; a cancelled token returns
+    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes this
+    /// behave identically to [`Self::compare_srgb`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_srgb`], plus [`ButteraugliError::Cancelled`] if
@@ -1641,10 +1641,10 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_linear_imgref`].
     ///
-    /// `stop` is checked once at the outermost per-scale boundary of the
-    /// warm-reference compute, before any per-pixel work; a cancelled token
-    /// returns [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes
-    /// this behave identically to [`Self::compare_linear_imgref`] at zero cost.
+    /// `stop` is checked before input conversion, between pipeline stages, and
+    /// at 64-row intervals inside kernel passes; a cancelled token returns
+    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] makes this
+    /// behave identically to [`Self::compare_linear_imgref`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_linear_imgref`], plus [`ButteraugliError::Cancelled`]

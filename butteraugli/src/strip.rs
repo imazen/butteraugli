@@ -298,9 +298,8 @@ pub fn butteraugli_strip(
 /// Like [`butteraugli_strip`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary); the per-strip diffmap kernels are never
-/// interrupted mid-strip. If the token signals a stop, returns
+/// Checks `stop` before input conversion, at each strip boundary, and
+/// during the per-strip diffmap computation. A stopped call returns
 /// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
@@ -408,9 +407,8 @@ pub fn butteraugli_linear_strip(
 /// Like [`butteraugli_linear_strip`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary); the per-strip diffmap kernels are never
-/// interrupted mid-strip. If the token signals a stop, returns
+/// Checks `stop` before input conversion, at each strip boundary, and
+/// during the per-strip diffmap computation. A stopped call returns
 /// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
@@ -544,9 +542,8 @@ fn validate_image_pair(
 /// strip's rows (with halo), accumulates the strip's interior into a
 /// single max + p-norm reducer, and produces the final score.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary) — never inside the per-strip diffmap
-/// kernels. A `cancel()` is therefore honoured at strip granularity.
+/// The walker checks `stop` at each strip boundary and passes it through
+/// to the diffmap computation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_strip_walker_linear(
     rgb1: &[f32],
@@ -689,15 +686,15 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_strip`].
     ///
-    /// `stop` is checked once per strip, at the outermost per-strip boundary
-    /// of the strip walker, before that strip's diffmap is computed; a
-    /// cancelled token returns [`ButteraugliError::Cancelled`].
+    /// Checks `stop` before input preparation, at each strip boundary, and
+    /// during diffmap computation. A stopped call returns
+    /// [`ButteraugliError::Cancelled`].
     /// [`enough::Unstoppable`] makes this behave identically to
     /// [`Self::compare_strip`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_strip`], plus [`ButteraugliError::Cancelled`] if
-    /// `stop` signals cancellation between strips.
+    /// `stop` signals cancellation.
     pub fn compare_strip_with_stop(
         &self,
         rgb: &[u8],
@@ -803,15 +800,15 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_linear_strip`].
     ///
-    /// `stop` is checked once per strip, at the outermost per-strip boundary
-    /// of the strip walker, before that strip's diffmap is computed; a
-    /// cancelled token returns [`ButteraugliError::Cancelled`].
+    /// Checks `stop` before input preparation, at each strip boundary, and
+    /// during diffmap computation. A stopped call returns
+    /// [`ButteraugliError::Cancelled`].
     /// [`enough::Unstoppable`] makes this behave identically to
     /// [`Self::compare_linear_strip`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_linear_strip`], plus [`ButteraugliError::Cancelled`]
-    /// if `stop` signals cancellation between strips.
+    /// if `stop` signals cancellation.
     pub fn compare_linear_strip_with_stop(
         &self,
         rgb: &[f32],
@@ -923,7 +920,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// As [`Self::compare_strip_srgb`], plus [`ButteraugliError::Cancelled`]
-    /// if `stop` signals cancellation between strips.
+    /// if `stop` signals cancellation.
     pub fn compare_strip_srgb_with_stop(
         &self,
         img: ImgRef<RGB8>,
