@@ -827,7 +827,12 @@ pub(crate) fn compare_psycho_score_only(
     let v1 = (one_per_pixels * total_p6).powf(1.0 / 6.0);
     let v2 = (one_per_pixels * total_p12).powf(1.0 / 12.0);
     let pnorm_3 = (v0 + v1 + v2) / 3.0;
-    Ok((f64::from(max_val), pnorm_3))
+    let score = if pnorm_3.is_nan() {
+        f64::NAN
+    } else {
+        f64::from(max_val)
+    };
+    Ok((score, pnorm_3))
 }
 
 pub(crate) fn single(
@@ -937,6 +942,9 @@ pub(crate) fn linear_mode(
         pa.recycle(&pool);
         pb.recycle(&pool);
         let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
+        if !score.is_finite() || !pnorm_3.is_finite() {
+            return Err(ButteraugliError::NonFiniteResult);
+        }
         return Ok(crate::diff::InternalResult {
             score,
             pnorm_3,
@@ -946,6 +954,9 @@ pub(crate) fn linear_mode(
     let dm =
         multires(src, dst, width, height, params, stop).map_err(ButteraugliError::Cancelled)?;
     let (score, pnorm_3) = crate::diff::compute_score_from_diffmap(&dm);
+    if !score.is_finite() || !pnorm_3.is_finite() {
+        return Err(ButteraugliError::NonFiniteResult);
+    }
     Ok(crate::diff::InternalResult {
         score,
         pnorm_3,

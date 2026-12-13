@@ -709,8 +709,15 @@ pub(crate) fn combine_channels_and_reduce_score_only(
     let v1 = (one_per_pixels * total_p6).powf(1.0 / 6.0);
     let v2 = (one_per_pixels * total_p12).powf(1.0 / 12.0);
     let pnorm_3 = (v0 + v1 + v2) / 3.0;
+    // `>` ignores NaN so `vmaxps` stays vectorized; propagate any NaN detected
+    // in the sum reduction rather than silently returning a finite max.
+    let score = if pnorm_3.is_nan() {
+        f64::NAN
+    } else {
+        f64::from(max_val)
+    };
 
-    Ok((f64::from(max_val), pnorm_3))
+    Ok((score, pnorm_3))
 }
 
 /// Computes the global max-norm score AND the libjxl 3-norm aggregation
@@ -788,21 +795,19 @@ pub(crate) fn compute_score_from_diffmap(
     let v1 = (one_per_pixels * total_p6).powf(1.0 / 6.0);
     let v2 = (one_per_pixels * total_p12).powf(1.0 / 12.0);
     let pnorm_3 = (v0 + v1 + v2) / 3.0;
+    // `>` ignores NaN so `vmaxps` stays vectorized; propagate any NaN detected
+    // in the sum reduction rather than silently returning a finite max.
+    let score = if pnorm_3.is_nan() {
+        f64::NAN
+    } else {
+        max_val as f64
+    };
 
-    (max_val as f64, pnorm_3)
+    (score, pnorm_3)
 }
 
-/// Subsamples linear RGB f32 buffer by 2x for multi-resolution processing.
-pub(crate) fn subsample_linear_rgb_2x(
-    rgb: &[f32],
-    width: usize,
-    height: usize,
-) -> (Vec<f32>, usize, usize) {
-    subsample_linear_rgb_2x_stop(rgb, width, height, &enough::Unstoppable)
-        .expect("Unstoppable never cancels")
-}
-
-/// Cancellable variant of [`subsample_linear_rgb_2x`], polling `stop` every 64 output rows.
+/// Subsamples linear RGB f32 buffer by 2x for multi-resolution processing,
+/// polling `stop` every 64 output rows.
 pub(crate) fn subsample_linear_rgb_2x_stop(
     rgb: &[f32],
     width: usize,
@@ -973,9 +978,8 @@ fn compute_score_only_multiresolution_linear(
             if !need_sub {
                 return Ok(None);
             }
-            let (sub_rgb1, sw, sh) = subsample_linear_rgb_2x(rgb1, width, height);
-            stop.check()?;
-            let (sub_rgb2, _, _) = subsample_linear_rgb_2x(rgb2, width, height);
+            let (sub_rgb1, sw, sh) = subsample_linear_rgb_2x_stop(rgb1, width, height, &stop)?;
+            let (sub_rgb2, _, _) = subsample_linear_rgb_2x_stop(rgb2, width, height, &stop)?;
             let sub = compute_diffmap_single_resolution_linear(
                 &sub_rgb1, &sub_rgb2, sw, sh, params, &stop,
             )?;
@@ -1024,9 +1028,8 @@ pub(crate) fn compute_diffmap_multiresolution_linear(
         // Parallel: compute full-res and half-res diffmaps simultaneously
         let (rsub, rfull) = maybe_join(
             || {
-                let (sub_rgb1, sw, sh) = subsample_linear_rgb_2x(rgb1, width, height);
-                stop.check()?;
-                let (sub_rgb2, _, _) = subsample_linear_rgb_2x(rgb2, width, height);
+                let (sub_rgb1, sw, sh) = subsample_linear_rgb_2x_stop(rgb1, width, height, &stop)?;
+                let (sub_rgb2, _, _) = subsample_linear_rgb_2x_stop(rgb2, width, height, &stop)?;
                 compute_diffmap_single_resolution_linear(
                     &sub_rgb1, &sub_rgb2, sw, sh, params, &stop,
                 )

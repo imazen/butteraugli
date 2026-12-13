@@ -822,17 +822,17 @@ pub fn butteraugli_with_stop(
         return Err(ButteraugliError::DimensionMismatch { w1, h1, w2, h2 });
     }
 
-    // Reject dimensions that would overflow `width * height * 3` (the
-    // interleaved RGB element count). On 32-bit targets this is reachable with
-    // benign-looking sizes; on 64-bit it can be reached when `imgref::Img` was
-    // built from a stride that truncated. Matches the check in
-    // `ButteraugliReference::new`.
-    w1.checked_mul(h1).and_then(|wh| wh.checked_mul(3)).ok_or(
+    // Reject dimensions that would overflow `width * height * 3` (including
+    // after reflect-padding sub-8px inputs up to the 8px floor).
+    let (pw, ph) = (w1.max(8), h1.max(8));
+    pw.checked_mul(ph).and_then(|wh| wh.checked_mul(3)).ok_or(
         ButteraugliError::DimensionOverflow {
             width: w1,
             height: h1,
         },
     )?;
+
+    stop.check().map_err(ButteraugliError::Cancelled)?;
 
     // Reflect(mirror)-pad sub-8px inputs up to the 8×8 floor so a small
     // image scores down to 1×1 instead of erroring. NO-OP at ≥8px
@@ -847,7 +847,7 @@ pub fn butteraugli_with_stop(
 
     let result = diff::compute_butteraugli_imgref(i1, i2, params, params.compute_diffmap, stop)?;
 
-    if !result.score.is_finite() {
+    if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
     }
 
@@ -946,14 +946,17 @@ pub fn butteraugli_linear_with_stop(
         return Err(ButteraugliError::DimensionMismatch { w1, h1, w2, h2 });
     }
 
-    // Reject dimensions that would overflow `width * height * 3`. See the
-    // matching check in `butteraugli` above.
-    w1.checked_mul(h1).and_then(|wh| wh.checked_mul(3)).ok_or(
+    // Reject dimensions that would overflow `width * height * 3` (including
+    // after reflect-padding sub-8px inputs up to the 8px floor).
+    let (pw, ph) = (w1.max(8), h1.max(8));
+    pw.checked_mul(ph).and_then(|wh| wh.checked_mul(3)).ok_or(
         ButteraugliError::DimensionOverflow {
             width: w1,
             height: h1,
         },
     )?;
+
+    stop.check().map_err(ButteraugliError::Cancelled)?;
 
     check_finite_rgb_imgref(img1)?;
     check_finite_rgb_imgref(img2)?;
@@ -970,7 +973,7 @@ pub fn butteraugli_linear_with_stop(
     let result =
         diff::compute_butteraugli_linear_imgref(i1, i2, params, params.compute_diffmap, stop)?;
 
-    if !result.score.is_finite() {
+    if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
     }
 
@@ -1660,5 +1663,89 @@ mod tests {
             matches!(err, ButteraugliError::DimensionOverflow { .. }),
             "expected DimensionOverflow, got {err:?}",
         );
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn test_thin_image_rejects_padded_dimension_overflow() {
+        let width = usize::MAX / 8 + 1;
+        // The padded pixel count overflows before either view can read data.
+        let srgb = ImgRef::new_stride(&[] as &[RGB8], width, 1, width);
+        let linear = ImgRef::new_stride(&[] as &[RGB<f32>], width, 1, width);
+        let params = ButteraugliParams::default();
+        for result in [
+            butteraugli(srgb, srgb, &params),
+            butteraugli_linear(linear, linear, &params),
+        ] {
+            assert!(
+                matches!(result, Err(ButteraugliError::DimensionOverflow { .. })),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_finite_overflow_nan_is_rejected_not_swallowed_as_zero() {
+        let (w, h) = (16, 16);
+        let mut a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        let mut b = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        a[8 * w + 8] = RGB::new(1e25, 0.0, 0.0);
+        b[8 * w + 8] = RGB::new(0.0, 1e25, 0.0);
+        let ia = Img::new(a.clone(), w, h);
+        let ib = Img::new(b.clone(), w, h);
+
+        for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+            for compute_diffmap in [false, true] {
+                let params = ButteraugliParams::default()
+                    .with_numerics(numerics)
+                    .with_compute_diffmap(compute_diffmap);
+                let err = butteraugli_linear(ia.as_ref(), ib.as_ref(), &params)
+                    .expect_err("internal overflow NaN must not return Ok(0.0)");
+                assert!(
+                    matches!(err, ButteraugliError::NonFiniteResult),
+                    "{numerics:?} map={compute_diffmap}: got {err:?}"
+                );
+            }
+        }
+
+        let strip_err =
+            butteraugli_linear_strip(ia.as_ref(), ib.as_ref(), &ButteraugliParams::default(), 8)
+                .expect_err("strip overflow NaN must be rejected");
+        assert!(matches!(strip_err, ButteraugliError::NonFiniteResult));
+
+        let a_flat: Vec<f32> = a.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let b_flat: Vec<f32> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let bref =
+            ButteraugliReference::new_linear(&a_flat, w, h, ButteraugliParams::default()).unwrap();
+        assert!(matches!(
+            bref.compare_linear(&b_flat),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
+
+        let r1: Vec<f32> = a.iter().map(|p| p.r).collect();
+        let g1: Vec<f32> = a.iter().map(|p| p.g).collect();
+        let b1: Vec<f32> = a.iter().map(|p| p.b).collect();
+        let r2: Vec<f32> = b.iter().map(|p| p.r).collect();
+        let g2: Vec<f32> = b.iter().map(|p| p.g).collect();
+        let b2: Vec<f32> = b.iter().map(|p| p.b).collect();
+        let pref = ButteraugliReference::new_linear_planar(
+            &r1,
+            &g1,
+            &b1,
+            w,
+            h,
+            w,
+            ButteraugliParams::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pref.compare_linear_planar(&r2, &g2, &b2, w),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
+        let mut dm = Vec::new();
+        assert!(matches!(
+            pref.compare_linear_planar_into(&r2, &g2, &b2, w, &mut dm),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
     }
 }

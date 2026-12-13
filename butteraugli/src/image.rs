@@ -18,19 +18,26 @@ use std::sync::{Mutex, PoisonError};
 /// pay for extra padding. Padding is never read, making this a pure layout
 /// change.
 pub(crate) fn aligned_stride(width: usize) -> usize {
+    checked_aligned_stride(width).expect("aligned_stride width overflow")
+}
+
+/// Checked variant of [`aligned_stride`] for pre-allocation admission math.
+pub(crate) fn checked_aligned_stride(width: usize) -> Option<usize> {
     if width == 0 {
-        return 0;
+        return Some(0);
     }
     let units = width.div_ceil(16);
-    (units + usize::from(units.is_multiple_of(16))) * 16
+    units
+        .checked_add(usize::from(units.is_multiple_of(16)))?
+        .checked_mul(16)
 }
 
 /// Largest padded plane used by Malta and transposed blur, in bytes.
 pub(crate) fn padded_plane_bytes(width: usize, height: usize) -> Option<usize> {
     let w = width.checked_add(8)?;
     let h = height.checked_add(8)?;
-    let rows = aligned_stride(w).checked_mul(h)?;
-    let transposed = aligned_stride(h).checked_mul(w)?;
+    let rows = checked_aligned_stride(w)?.checked_mul(h)?;
+    let transposed = checked_aligned_stride(h)?.checked_mul(w)?;
     rows.max(transposed).checked_mul(size_of::<f32>())
 }
 
@@ -130,6 +137,21 @@ impl BufferPool {
                 pool.pop();
             }
             self.reuse_padding = true;
+        } else {
+            self.max_buffers = MAX_POOL_BUFFERS;
+            self.reuse_padding = false;
+            let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+            while pool.len() > self.max_buffers {
+                if let Some((idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, cached)| cached.capacity())
+                {
+                    pool.swap_remove(idx);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -198,19 +220,38 @@ impl BufferPool {
             }
             return;
         }
-        if self
-            .max_bytes
-            .is_some_and(|limit| buf.capacity().saturating_mul(size_of::<f32>()) > limit)
-        {
+        let buf_bytes = buf.capacity().saturating_mul(size_of::<f32>());
+        if self.max_bytes.is_some_and(|limit| buf_bytes > limit) {
             return; // An oversized plane must not evict smaller, usable buffers.
         }
         let mut pool = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never evict smaller usable buffers if `buf` still would not fit after
+        // dropping every strictly smaller cached buffer.
+        let mut ge_count = 0usize;
+        let mut ge_bytes = 0usize;
+        for cached in pool.iter() {
+            if cached.capacity() >= buf.capacity() {
+                ge_count += 1;
+                ge_bytes =
+                    ge_bytes.saturating_add(cached.capacity().saturating_mul(size_of::<f32>()));
+            }
+        }
+        if ge_count >= self.max_buffers
+            || self
+                .max_bytes
+                .is_some_and(|limit| ge_bytes.saturating_add(buf_bytes) > limit)
+        {
+            return;
+        }
         let mut displaced = Vec::new();
         loop {
-            let retained: usize = pool.iter().map(|b| b.capacity() * size_of::<f32>()).sum();
-            let fits = self.max_bytes.is_none_or(|limit| {
-                retained.saturating_add(buf.capacity().saturating_mul(size_of::<f32>())) <= limit
-            });
+            let retained: usize = pool
+                .iter()
+                .map(|b| b.capacity().saturating_mul(size_of::<f32>()))
+                .sum();
+            let fits = self
+                .max_bytes
+                .is_none_or(|limit| retained.saturating_add(buf_bytes) <= limit);
             if pool.len() < self.max_buffers && fits {
                 pool.push(buf);
                 break;
@@ -874,6 +915,38 @@ mod tests {
         let large = pool.take(4096);
         assert_eq!(large.capacity(), 4096);
         assert_eq!(pool.retained_bytes(), 1024 * core::mem::size_of::<f32>());
+    }
+
+    #[test]
+    fn byte_limited_pool_does_not_evict_when_new_buffer_still_cannot_fit() {
+        let mut pool = super::BufferPool::new();
+        // Limit = 100 f32s (400 bytes). Hold [16, 40, 40] = 96 f32s.
+        pool.configure(Some(100 * core::mem::size_of::<f32>()));
+        pool.put(Vec::with_capacity(16));
+        pool.put(Vec::with_capacity(40));
+        pool.put(Vec::with_capacity(40));
+        assert_eq!(pool.cached_count(), 3);
+        assert_eq!(pool.retained_bytes(), 96 * core::mem::size_of::<f32>());
+
+        // Incoming 32-f32 buffer cannot fit alongside the two 40-f32 buffers
+        // (40 + 40 + 32 = 112 > 100), so the smaller 16-f32 buffer must NOT
+        // be evicted.
+        pool.put(Vec::with_capacity(32));
+        assert_eq!(pool.cached_count(), 3);
+        assert_eq!(pool.retained_bytes(), 96 * core::mem::size_of::<f32>());
+    }
+
+    #[test]
+    fn configure_none_resets_default_limits() {
+        let mut pool = super::BufferPool::new();
+        pool.configure(Some(1024 * 1024));
+        for _ in 0..12 {
+            pool.put(Vec::with_capacity(64));
+        }
+        assert_eq!(pool.cached_count(), 12);
+        pool.configure(None);
+        assert_eq!(pool.cached_count(), super::MAX_POOL_BUFFERS);
+        assert!(!pool.reuse_padding);
     }
 
     use super::*;

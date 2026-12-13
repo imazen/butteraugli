@@ -761,6 +761,7 @@ impl Scorer {
         stop: &dyn Stop,
     ) -> Result<Scores, ButteraugliError> {
         self.check_compatible(distorted)?;
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         match &self.backing {
             // `compare_linear_planar_impl` skips the buffer-size and
             // finiteness validation that the public `compare_linear_planar*`
@@ -778,17 +779,13 @@ impl Scorer {
                     stop,
                 )
                 .and_then(|r| {
-                    if r.score.is_finite() {
+                    if r.score.is_finite() && r.pnorm_3.is_finite() {
                         Ok(r)
                     } else {
                         Err(ButteraugliError::NonFiniteResult)
                     }
                 })
                 .map(|r| {
-                    // The warm-reference path always materialises a diffmap
-                    // internally and hands it back regardless of
-                    // `compute_diffmap`. This API promises a diffmap only
-                    // when one was asked for, so drop it otherwise.
                     let mut s = Scores::from_result(r);
                     if !self.diffmap {
                         s.diffmap = None;
@@ -844,7 +841,7 @@ impl Scorer {
                     diffmap_out,
                     &enough::Unstoppable,
                 )?;
-                if !max_norm.is_finite() {
+                if !max_norm.is_finite() || !pnorm_3.is_finite() {
                     return Err(ButteraugliError::NonFiniteResult);
                 }
                 Ok(Scores {

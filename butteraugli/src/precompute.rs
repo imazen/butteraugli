@@ -43,13 +43,19 @@ fn validate_linear_planes(
     width: usize,
     height: usize,
 ) -> Result<(), ButteraugliError> {
-    if width < 8
-        || height < 8
-        || planes
-            .iter()
-            .any(|p| p.width() != width || p.height() != height)
-    {
+    if width < 8 || height < 8 {
         return Err(ButteraugliError::InvalidDimensions { width, height });
+    }
+    if let Some(bad) = planes
+        .iter()
+        .find(|p| p.width() != width || p.height() != height)
+    {
+        return Err(ButteraugliError::DimensionMismatch {
+            w1: width,
+            h1: height,
+            w2: bad.width(),
+            h2: bad.height(),
+        });
     }
     for p in planes {
         for row in p.rows() {
@@ -120,10 +126,12 @@ impl ScaleData {
     #[must_use]
     fn estimated_byte_size(width: usize, height: usize) -> usize {
         // ImageF uses the shared cache-aware aligned stride — see `ImageF::new`.
-        let stride = crate::image::aligned_stride(width);
-        let plane = stride * height * core::mem::size_of::<f32>();
+        let stride = crate::image::checked_aligned_stride(width).unwrap_or(usize::MAX);
+        let plane = stride
+            .saturating_mul(height)
+            .saturating_mul(core::mem::size_of::<f32>());
         // PsychoImage(uhf2 + hf2 + mf3 + lf3 = 10) + PrecomputedMask(2).
-        12 * plane
+        12usize.saturating_mul(plane)
     }
 }
 
@@ -572,6 +580,14 @@ impl ButteraugliReference {
             return Err(ButteraugliError::InvalidDimensions { width, height });
         }
 
+        if stride < width {
+            return Err(ButteraugliError::InvalidParameter {
+                name: "stride",
+                value: stride as f64,
+                reason: "stride must be at least image width",
+            });
+        }
+
         let min_size = stride
             .checked_mul(height)
             .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
@@ -947,10 +963,13 @@ impl ButteraugliReference {
         &self,
         input: &crate::jxl_xyb::JxlXyb<'_>,
     ) -> Result<ButteraugliResult, ButteraugliError> {
-        if input.size() != (self.width, self.height) {
-            return Err(ButteraugliError::InvalidDimensions {
-                width: input.size().0,
-                height: input.size().1,
+        let (w2, h2) = input.size();
+        if (w2, h2) != (self.width, self.height) {
+            return Err(ButteraugliError::DimensionMismatch {
+                w1: self.width,
+                h1: self.height,
+                w2,
+                h2,
             });
         }
         let (full, half) = crate::jxl_xyb::prepare(input, &self.params, &self.pool)?;
@@ -1036,8 +1055,10 @@ impl ButteraugliReference {
             });
         }
 
+        stop.check().map_err(ButteraugliError::Cancelled)?;
+
         let result = self.compare_impl(rgb, stop)?;
-        if !result.score.is_finite() {
+        if !result.score.is_finite() || !result.pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         Ok(result)
@@ -1079,10 +1100,12 @@ impl ButteraugliReference {
             });
         }
 
+        stop.check().map_err(ButteraugliError::Cancelled)?;
+
         check_finite_f32(rgb, "compare linear rgb")?;
 
         let result = self.compare_linear_impl(rgb, stop)?;
-        if !result.score.is_finite() {
+        if !result.score.is_finite() || !result.pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         Ok(result)
@@ -1106,6 +1129,13 @@ impl ButteraugliReference {
         b: &[f32],
         stride: usize,
     ) -> Result<ButteraugliResult, ButteraugliError> {
+        if stride < self.width {
+            return Err(ButteraugliError::InvalidParameter {
+                name: "stride",
+                value: stride as f64,
+                reason: "stride must be at least image width",
+            });
+        }
         // Mirror the checked_mul in `new_linear_planar` — a stride coming from
         // an adversarial caller can otherwise overflow the per-channel buffer
         // size on 32-bit targets, panicking before the buffer length check.
@@ -1129,7 +1159,7 @@ impl ButteraugliReference {
 
         // Non-cancellable entry point — `Unstoppable` is zero-cost.
         let result = self.compare_linear_planar_impl(r, g, b, stride, &enough::Unstoppable)?;
-        if !result.score.is_finite() {
+        if !result.score.is_finite() || !result.pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         Ok(result)
@@ -1154,6 +1184,13 @@ impl ButteraugliReference {
         stride: usize,
         stop: &dyn enough::Stop,
     ) -> Result<ButteraugliResult, ButteraugliError> {
+        if stride < self.width {
+            return Err(ButteraugliError::InvalidParameter {
+                name: "stride",
+                value: stride as f64,
+                reason: "stride must be at least image width",
+            });
+        }
         let min_size =
             stride
                 .checked_mul(self.height)
@@ -1168,12 +1205,14 @@ impl ButteraugliReference {
             });
         }
 
+        stop.check().map_err(ButteraugliError::Cancelled)?;
+
         check_finite_f32(&r[..min_size], "compare planar r")?;
         check_finite_f32(&g[..min_size], "compare planar g")?;
         check_finite_f32(&b[..min_size], "compare planar b")?;
 
         let result = self.compare_linear_planar_impl(r, g, b, stride, stop)?;
-        if !result.score.is_finite() {
+        if !result.score.is_finite() || !result.pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         Ok(result)
@@ -1207,6 +1246,13 @@ impl ButteraugliReference {
         stride: usize,
         diffmap_out: &mut Vec<f32>,
     ) -> Result<(f64, f64), ButteraugliError> {
+        if stride < self.width {
+            return Err(ButteraugliError::InvalidParameter {
+                name: "stride",
+                value: stride as f64,
+                reason: "stride must be at least image width",
+            });
+        }
         let min_size =
             stride
                 .checked_mul(self.height)
@@ -1234,7 +1280,7 @@ impl ButteraugliReference {
             diffmap_out,
             &enough::Unstoppable,
         )?;
-        if !score.is_finite() {
+        if !score.is_finite() || !pnorm_3.is_finite() {
             return Err(ButteraugliError::NonFiniteResult);
         }
         Ok((score, pnorm_3))
@@ -1562,6 +1608,7 @@ impl ButteraugliReference {
                 h2: img.height(),
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         let linear = crate::exact::srgb_imgref(img, self.params.numerics());
         self.compare_linear_with_stop(&linear, stop)
     }
@@ -1600,6 +1647,7 @@ impl ButteraugliReference {
                 h2: img.height(),
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         let rgb = crate::diff::imgref_rgbf32_to_f32_vec(img);
         self.compare_linear_with_stop(&rgb, stop)
     }
@@ -2420,9 +2468,9 @@ impl ButteraugliReference {
                     params,
                     pool,
                     &stop,
-                )?;
+                );
                 ps2.recycle(pool);
-                Ok(dm)
+                dm
             },
             || -> Result<Option<ImageF>, enough::StopReason> {
                 match half_ref {
@@ -2439,11 +2487,12 @@ impl ButteraugliReference {
                             intensity_target,
                             pool,
                             &stop,
-                        )?;
-                        // B7b: return subsample buffers to pool for reuse
+                        );
+                        // B7b: return subsample buffers to pool for reuse even on cancel
                         pool.put(sub_r);
                         pool.put(sub_g);
                         pool.put(sub_b);
+                        let sub_xyb = sub_xyb?;
                         let sub_ps = separate_frequencies_owned(sub_xyb, pool, &stop)?;
                         let dm = compute_diffmap_with_precomputed(
                             &half.psycho,
@@ -2452,17 +2501,31 @@ impl ButteraugliReference {
                             params,
                             pool,
                             &stop,
-                        )?;
+                        );
                         sub_ps.recycle(pool);
-                        Ok(Some(dm))
+                        Ok(Some(dm?))
                     }
                     None => Ok(None),
                 }
             },
         );
 
-        let mut diffmap = rdiffmap.map_err(ButteraugliError::Cancelled)?;
-        let sub_diffmap = rsub.map_err(ButteraugliError::Cancelled)?;
+        let mut diffmap = match rdiffmap {
+            Ok(dm) => dm,
+            Err(err) => {
+                if let Ok(Some(sub)) = rsub {
+                    sub.recycle(pool);
+                }
+                return Err(ButteraugliError::Cancelled(err));
+            }
+        };
+        let sub_diffmap = match rsub {
+            Ok(sub) => sub,
+            Err(err) => {
+                diffmap.recycle(pool);
+                return Err(ButteraugliError::Cancelled(err));
+            }
+        };
 
         if let Some(sub) = sub_diffmap {
             add_supersampled_2x(&sub, 0.5, &mut diffmap);
@@ -3023,8 +3086,13 @@ fn compute_score_from_diffmap(_token: archmage::SimdToken, diffmap: &ImageF) -> 
     let v1 = (one_per_pixels * total_p6).powf(1.0 / 6.0);
     let v2 = (one_per_pixels * total_p12).powf(1.0 / 12.0);
     let pnorm_3 = (v0 + v1 + v2) / 3.0;
+    let score = if pnorm_3.is_nan() {
+        f64::NAN
+    } else {
+        max_val as f64
+    };
 
-    (max_val as f64, pnorm_3)
+    (score, pnorm_3)
 }
 
 /// Adds supersampled diffmap contribution (2× upsampling with blending).
@@ -4340,5 +4408,139 @@ mod region_tests {
                 capture,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn test_linear_planar_rejects_stride_less_than_width() {
+        let buf = vec![0.5f32; 16 * 16];
+        let err = ButteraugliReference::new_linear_planar(
+            &buf,
+            &buf,
+            &buf,
+            16,
+            16,
+            8,
+            ButteraugliParams::default(),
+        )
+        .err()
+        .expect("stride < width must error");
+        assert!(
+            matches!(
+                err,
+                ButteraugliError::InvalidParameter { name: "stride", .. }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let valid = ButteraugliReference::new_linear_planar(
+            &buf,
+            &buf,
+            &buf,
+            16,
+            16,
+            16,
+            ButteraugliParams::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            valid.compare_linear_planar(&buf, &buf, &buf, 8),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+        assert!(matches!(
+            valid.compare_linear_planar_with_stop(&buf, &buf, &buf, 8, &enough::Unstoppable),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+        let mut dm = Vec::new();
+        assert!(matches!(
+            valid.compare_linear_planar_into(&buf, &buf, &buf, 8, &mut dm),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+    }
+
+    #[test]
+    fn test_compare_linear_planes_dimension_mismatch_error_variant() {
+        let buf16 = vec![0.25f32; 16 * 16];
+        let buf24 = vec![0.25f32; 24 * 24];
+        let bref = ButteraugliReference::new_linear_planes(
+            [
+                imgref::Img::new(&buf16[..], 16, 16),
+                imgref::Img::new(&buf16[..], 16, 16),
+                imgref::Img::new(&buf16[..], 16, 16),
+            ],
+            ButteraugliParams::default(),
+        )
+        .unwrap();
+        let err = bref
+            .compare_linear_planes_with(
+                [
+                    imgref::Img::new(&buf24[..], 24, 24),
+                    imgref::Img::new(&buf24[..], 24, 24),
+                    imgref::Img::new(&buf24[..], 24, 24),
+                ],
+                &enough::Unstoppable,
+                |_, _, _| (),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ButteraugliError::DimensionMismatch {
+                    w1: 16,
+                    h1: 16,
+                    w2: 24,
+                    h2: 24,
+                    ..
+                }
+            ),
+            "expected DimensionMismatch, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "jxl-xyb")]
+    #[test]
+    fn test_compare_jxl_xyb_dimension_mismatch_error_variant() {
+        let buf16 = vec![0.0f32; 16 * 16];
+        let buf24 = vec![0.0f32; 24 * 24];
+        let xyb16 = crate::jxl_xyb::JxlXyb::with_stride(
+            [&buf16[..], &buf16[..], &buf16[..]],
+            16,
+            16,
+            16,
+            80.0,
+        )
+        .unwrap();
+        let xyb24 = crate::jxl_xyb::JxlXyb::with_stride(
+            [&buf24[..], &buf24[..], &buf24[..]],
+            24,
+            24,
+            24,
+            80.0,
+        )
+        .unwrap();
+        let bref = ButteraugliReference::new_jxl_xyb(&xyb16, ButteraugliParams::default()).unwrap();
+        let err = bref.compare_jxl_xyb(&xyb24).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ButteraugliError::DimensionMismatch {
+                    w1: 16,
+                    h1: 16,
+                    w2: 24,
+                    h2: 24,
+                    ..
+                }
+            ),
+            "expected DimensionMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_estimated_reference_bytes_does_not_overflow_on_huge_dims() {
+        let bytes = ButteraugliReference::estimated_reference_bytes(
+            usize::MAX,
+            2,
+            &ButteraugliParams::default(),
+        );
+        assert_eq!(bytes, usize::MAX);
     }
 }
