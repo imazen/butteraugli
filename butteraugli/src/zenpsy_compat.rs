@@ -430,6 +430,52 @@ fn cost_profile(params: &ButteraugliParams) -> &'static MetricCostProfile {
     }
 }
 
+/// Adjust `eval_scratch` for an explicit `ButteraugliParams::scratch_cache_bytes`
+/// pool budget relative to the automatic default (`min(24 * plane, 256 MiB)`).
+fn adjust_for_scratch_cache(
+    plan: ResourcePlan,
+    params: &ButteraugliParams,
+    w: usize,
+    h: usize,
+) -> ResourcePlan {
+    let Some(budget) = params.scratch_cache_bytes() else {
+        return plan;
+    };
+    let (Some(plane), Some(auto)) = (
+        crate::image::padded_plane_bytes(w, h),
+        crate::image::automatic_scratch_cache_bytes(w, h),
+    ) else {
+        return plan;
+    };
+    let max_pool = plane.saturating_mul(crate::image::MAX_CONFIGURED_POOL_BUFFERS);
+    let effective = budget.min(max_pool);
+    let host = plan.eval_scratch().host();
+    let (Some(est), Some(bnd)) = (host.estimate_bytes(), host.upper_bound_bytes()) else {
+        return plan;
+    };
+    let adjusted = match effective.cmp(&auto) {
+        core::cmp::Ordering::Greater => {
+            let extra = (effective - auto) as u64;
+            MemoryAmount::bounded(est.saturating_add(extra / 5), bnd.saturating_add(extra))
+        }
+        core::cmp::Ordering::Less => {
+            // Active buffers remain required; only idle pool retention shrinks
+            // (~20% of the tightened pool delta is saved at peak).
+            let saved_est = ((auto - effective) / 5) as u64;
+            let saved_bnd = ((auto - effective) / 7) as u64;
+            let new_est = est.saturating_sub(saved_est).max((est * 3) / 4);
+            let new_bnd = bnd
+                .saturating_sub(saved_bnd)
+                .max((bnd * 4) / 5)
+                .max(new_est);
+            MemoryAmount::bounded(new_est, new_bnd)
+        }
+        core::cmp::Ordering::Equal => host,
+    };
+    let dev = plan.eval_scratch().device();
+    plan.with_eval_scratch(MemoryFootprint::new(adjusted, dev))
+}
+
 impl Metric for ButteraugliMetric {
     type Output = helpers::Assessment;
     fn id(&self) -> MetricId {
@@ -452,13 +498,20 @@ impl Metric for ButteraugliMetric {
         Some(Self::MAP_KEY)
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        cost_profile(&self.params).plan_standard_rgb(
+        let plan = cost_profile(&self.params).plan_standard_rgb(
             OperationKind::Evaluate,
             query,
             &[Self::MAP_KEY],
             None,
             "butteraugli",
-        )
+        )?;
+        let (w, h) = query.reference().size();
+        Ok(adjust_for_scratch_cache(
+            plan,
+            &self.params,
+            w as usize,
+            h as usize,
+        ))
     }
     fn evaluate(
         &mut self,
@@ -542,16 +595,20 @@ impl WarmReference for PreparedButteraugli {
         self.reference.shrink_to_fit();
     }
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        cost_profile(self.reference.params()).plan_standard_rgb(
+        let (w, h) = (self.reference.width(), self.reference.height());
+        let plan = cost_profile(self.reference.params()).plan_standard_rgb(
             OperationKind::WarmEvaluate,
             query,
             &[ButteraugliMetric::MAP_KEY],
-            Some((
-                self.reference.width() as u32,
-                self.reference.height() as u32,
-            )),
+            Some((w as u32, h as u32)),
             "butteraugli",
-        )
+        )?;
+        Ok(adjust_for_scratch_cache(
+            plan,
+            self.reference.params(),
+            w,
+            h,
+        ))
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         own(|f| self.with_evaluation(c, o, f))
@@ -653,13 +710,14 @@ impl WarmReference for ButteraugliRegion<'_> {
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         let (rx, ry, w, h) = self.rect;
         let region = PixelRect::new(rx as u32, ry as u32, w as u32, h as u32);
-        cost_profile(self.parent.params()).plan_standard_rgb(
+        let plan = cost_profile(self.parent.params()).plan_standard_rgb(
             OperationKind::WarmRegionEvaluate { region },
             query,
             &[ButteraugliMetric::MAP_KEY],
             Some((w as u32, h as u32)),
             "butteraugli",
-        )
+        )?;
+        Ok(adjust_for_scratch_cache(plan, self.parent.params(), w, h))
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         own(|f| self.with_evaluation(c, o, f))

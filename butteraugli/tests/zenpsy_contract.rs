@@ -380,6 +380,25 @@ fn butteraugli_resource_plan_honors_single_res_numerics_layout_and_maps() {
         Some(256 * 192 * 4)
     );
     assert_eq!(map_lend.output().host().estimate_bytes(), Some(0));
+
+    // Explicit scratch_cache_bytes tightens or expands eval_scratch relative to auto.
+    let tight =
+        ButteraugliMetric::with_params(ButteraugliParams::default().with_scratch_cache_bytes(0));
+    let large = ButteraugliMetric::with_params(
+        ButteraugliParams::default().with_scratch_cache_bytes(512 * 1024 * 1024),
+    );
+    let q_big = ResourceQuery::new(FrameSpec::packed(512, 384, formats::RGB8_SRGB.clone()));
+    let s_tight = plan_score(&tight, &q_big).unwrap();
+    let s_auto = plan_score(&multi, &q_big).unwrap();
+    let s_large = plan_score(&large, &q_big).unwrap();
+    assert!(
+        s_tight.eval_scratch().host().estimate_bytes().unwrap()
+            < s_auto.eval_scratch().host().estimate_bytes().unwrap()
+    );
+    assert!(
+        s_large.eval_scratch().host().upper_bound_bytes().unwrap()
+            > s_auto.eval_scratch().host().upper_bound_bytes().unwrap()
+    );
 }
 
 #[test]
