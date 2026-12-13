@@ -118,6 +118,19 @@ impl BufferPool {
         }
     }
 
+    /// Creates a stage-local pool bounded to [`MAX_POOL_BUFFERS`] that allows
+    /// slightly padded scratch buffers (such as Malta's `(w+8)×(h+8)`
+    /// border-padded plane) to satisfy subsequent `w × h` requests in the same
+    /// stage instead of allocating another full-size plane.
+    pub(crate) fn with_padding_reuse() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::new()),
+            max_buffers: MAX_POOL_BUFFERS,
+            max_bytes: None,
+            reuse_padding: true,
+        }
+    }
+
     /// Configure only the comparison cache after persistent planes are built.
     pub(crate) fn configure(&mut self, bytes: Option<usize>) {
         self.max_bytes = bytes;
@@ -955,6 +968,28 @@ mod tests {
         pool.configure(None);
         assert_eq!(pool.cached_count(), super::MAX_POOL_BUFFERS);
         assert!(!pool.reuse_padding);
+    }
+
+    #[test]
+    fn padding_reuse_pool_reuses_malta_padded_plane_for_image_plane() {
+        let pool = super::BufferPool::with_padding_reuse();
+        let (w, h) = (1920, 1080);
+        let padded = ImageF::from_pool_dirty(w + 8, h + 8, &pool);
+        let padded_ptr = padded.data().as_ptr();
+        padded.recycle(&pool);
+        assert_eq!(pool.cached_count(), 1);
+
+        // Masking requests w×h; within +12.5% capacity slack, so Malta's padded buffer is reused.
+        let reused = ImageF::from_pool_dirty(w, h, &pool);
+        assert_eq!(reused.data().as_ptr(), padded_ptr);
+        assert_eq!(reused.data().len(), super::aligned_stride(w) * h);
+        assert_eq!(pool.cached_count(), 0);
+        reused.recycle(&pool);
+
+        // Half-resolution planes are well outside the +12.5% slack and must NOT steal the full plane.
+        let half = ImageF::from_pool_dirty(w / 2, h / 2, &pool);
+        assert_ne!(half.data().as_ptr(), padded_ptr);
+        assert_eq!(pool.cached_count(), 1);
     }
 
     use super::*;

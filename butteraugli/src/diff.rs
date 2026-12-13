@@ -927,7 +927,11 @@ fn compute_single_resolution_intermediates(
     let ps1 = rps1?;
     let ps2 = rps2?;
 
-    let pool = BufferPool::new();
+    // Stage-local pool for Malta + masking: allow Malta's `(w+8)×(h+8)` padded
+    // scratch plane to be reused by masking's `w×h` planes, while keeping
+    // ps1/ps2 on their own short-lived pools above so idle buffers drop before
+    // this stage and single-threaded glibc arena reuse stays intact.
+    let pool = BufferPool::with_padding_reuse();
     let mut block_diff_ac = compute_psycho_diff_malta(
         &ps1,
         &ps2,
