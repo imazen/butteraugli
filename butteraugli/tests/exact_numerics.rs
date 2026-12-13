@@ -80,7 +80,7 @@ fn exact_is_bit_identical_at_all_available_simd_tiers() {
             let bits = (r.score.to_bits(), r.pnorm_3.to_bits(), map_bits(&r));
             // Frozen x86/scalar fingerprints also execute in cross-architecture CI.
             let (score, p3, map) = match (w, h) {
-                (7, 9) => (0x3ff918c740000000, 0x3ff7ee5c8a0169f1, 0x5d82edc20f83be27),
+                (7, 9) => (0x3ff918c740000000, 0x3ff7f784e12257e9, 0x5d82edc20f83be27),
                 (16, 16) => (0x3fff1e3aa0000000, 0x3ffe78618ead8a9b, 0x9c7dabcec8620c81),
                 (65, 49) => (0x4000312080000000, 0x3ffe007c790e0907, 0xbd68558e8f5e1dce),
                 _ => unreachable!(),
@@ -95,6 +95,96 @@ fn exact_is_bit_identical_at_all_available_simd_tiers() {
             }
         });
         eprintln!("{report}");
+    }
+}
+
+#[test]
+fn sub_8_scores_reduce_over_the_cropped_diffmap() {
+    use butteraugli::{ButteraugliResult, RGB, butteraugli_linear, srgb_to_linear};
+
+    let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
+    let sizes = (1..8)
+        .flat_map(|w| (1..8).map(move |h| (w, h)))
+        .chain([(7, 9), (9, 7)]);
+    for (w, h) in sizes {
+        let (a, b) = pair(w, h);
+        let to_linear = |pixels: &[RGB8]| -> Vec<_> {
+            pixels
+                .iter()
+                .map(|p| {
+                    RGB::new(
+                        srgb_to_linear(p.r),
+                        srgb_to_linear(p.g),
+                        srgb_to_linear(p.b),
+                    )
+                })
+                .collect()
+        };
+        let linear_a = to_linear(&a);
+        let linear_b = to_linear(&b);
+        let (a, b) = (Img::new(a.as_slice(), w, h), Img::new(b.as_slice(), w, h));
+        let (linear_a, linear_b) = (
+            Img::new(linear_a.as_slice(), w, h),
+            Img::new(linear_b.as_slice(), w, h),
+        );
+        for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+            let off = ButteraugliParams::new().with_numerics(numerics);
+            let on = off.clone().with_compute_diffmap(true);
+            let check = |space, result: ButteraugliResult, score_only: ButteraugliResult| {
+                let map = result.diffmap.as_ref().unwrap();
+                let case = (space, numerics, w, h);
+                assert_eq!((map.width(), map.height()), (w, h), "{case:?}");
+                assert_eq!(map.buf().len(), w * h, "{case:?}");
+                let max = f64::from(map.buf().iter().copied().fold(0.0, f32::max));
+                assert_eq!(result.score.to_bits(), max.to_bits(), "{case:?}");
+                let p3 = [3, 6, 12]
+                    .into_iter()
+                    .map(|p| {
+                        let sum: f64 = map.buf().iter().map(|&d| f64::from(d).powi(p)).sum();
+                        (sum / (w * h) as f64).powf(1.0 / f64::from(p))
+                    })
+                    .sum::<f64>()
+                    / 3.0;
+                let scale = max.max(1.0);
+                assert!(
+                    (result.pnorm_3 - p3).abs() <= 32.0 * f64::EPSILON * scale,
+                    "{case:?}"
+                );
+                assert_eq!(
+                    result.pnorm(3.0).unwrap().to_bits(),
+                    result.pnorm_3.to_bits(),
+                    "{case:?}"
+                );
+                for p in [3.0 - 2e-6, 3.0 + 2e-6] {
+                    assert!(
+                        (result.pnorm(p).unwrap() - p3).abs() < 1e-5 * scale,
+                        "{case:?} at p={p}"
+                    );
+                }
+                assert!(score_only.diffmap.is_none(), "{case:?}");
+                assert_eq!(
+                    score_only.score.to_bits(),
+                    result.score.to_bits(),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    score_only.pnorm_3.to_bits(),
+                    result.pnorm_3.to_bits(),
+                    "{case:?}"
+                );
+            };
+
+            check(
+                "sRGB",
+                butteraugli(a, b, &on).unwrap(),
+                butteraugli(a, b, &off).unwrap(),
+            );
+            check(
+                "linear RGB",
+                butteraugli_linear(linear_a, linear_b, &on).unwrap(),
+                butteraugli_linear(linear_a, linear_b, &off).unwrap(),
+            );
+        }
     }
 }
 
@@ -317,6 +407,14 @@ fn exact_all_srgb_reference_ingresses_agree() {
 #[test]
 fn fast_outputs_match_frozen_main_bits() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
+    use archmage::SimdToken;
+
+    let _token_lock = archmage::testing::lock_token_testing();
+    // Workspace dependencies expose the V4 token even in a serial build
+    // without butteraugli's avx512 feature. The FIR V4 dispatch arms require
+    // both the crate feature and a CPU that can run them.
+    let fir_uses_v4 = cfg!(feature = "avx512") && archmage::X64V4Token::summon().is_some();
+    let params = ButteraugliParams::new().with_compute_diffmap(true);
     for (w, h, score, p3, map) in [
         (
             16,
@@ -339,23 +437,68 @@ fn fast_outputs_match_frozen_main_bits() {
             0x3ffe007b9806be00,
             0x931480216fd828ec,
         ),
+        // Wide enough to exercise the independent-lane convolution groups
+        // (8×8 at 96/97 px and 8×16 at 160/161 px), including odd-width tails.
+        (
+            96,
+            49,
+            0x400030b7a0000000,
+            0x3ffe4e630241d51d,
+            0x80bfbd3e9c5cbe3d,
+        ),
+        (
+            97,
+            49,
+            0x4000249ac0000000,
+            0x3ffe4ada44773c61,
+            0x5a59c2e83fac0a08,
+        ),
+        (
+            160,
+            49,
+            0x4000781ac0000000,
+            0x3ffe81f1e25d7bab,
+            0xf16700ee4d43356f,
+        ),
+        (
+            161,
+            49,
+            0x40008a58a0000000,
+            0x3ffe88df94a24b63,
+            0xe62fd170eb063e0c,
+        ),
     ] {
         // Use the same AVX2/FMA tier as the frozen capture on AVX-512 hosts too.
-        let _token_lock = archmage::testing::lock_token_testing();
         archmage::X64V4Token::dangerously_disable_token_process_wide(true).unwrap();
-        let (a, b) = pair(w, h);
-        let r = butteraugli(
-            Img::new(a, w, h).as_ref(),
-            Img::new(b, w, h).as_ref(),
-            &ButteraugliParams::new().with_compute_diffmap(true),
-        )
-        .unwrap();
-        let hash = map_hash(&map_bits(&r));
+        let r = compare_pair(w, h, &params);
         archmage::X64V4Token::dangerously_disable_token_process_wide(false).unwrap();
         assert_eq!(
-            (r.score.to_bits(), r.pnorm_3.to_bits(), hash),
+            (
+                r.score.to_bits(),
+                r.pnorm_3.to_bits(),
+                map_hash(&map_bits(&r))
+            ),
             (score, p3, map),
-            "{w}x{h}"
+            "{w}x{h} AVX2/FMA"
+        );
+        // The AVX2 and AVX-512 paths have the same frozen bits once rows are
+        // wide enough that their vector tails agree; the two smallest cases
+        // have different tier-specific boundary arithmetic on main, so pin
+        // each tier to its own main capture.
+        let expected = match (fir_uses_v4, w) {
+            (true, 16) => (0x3fff1e3e80000000, 0x3ffe785b33beedc9, 0xeb174259edc0b475),
+            (true, 17) => (0x3fff94eda0000000, 0x3ffe9d03f89508e5, 0x28bb52627d11681d),
+            _ => (score, p3, map),
+        };
+        let r = compare_pair(w, h, &params);
+        assert_eq!(
+            (
+                r.score.to_bits(),
+                r.pnorm_3.to_bits(),
+                map_hash(&map_bits(&r))
+            ),
+            expected,
+            "{w}x{h} automatic dispatch (AVX-512 FIR: {fir_uses_v4})"
         );
     }
 }

@@ -226,3 +226,105 @@ fn butteraugli_strip_imgref_passthrough() {
     let result = butteraugli_strip(img, img, &params, 16).unwrap();
     assert!(result.score < 0.001);
 }
+
+#[test]
+fn strip_odd_halo_rows_preserves_multiresolution_phase() {
+    use butteraugli::{ButteraugliStripConfig, Numerics, butteraugli_strip_with_config};
+
+    let (w, h) = (256usize, 256usize);
+    let src = gradient_rgb8(w, h, 3);
+    let mut dst = src.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let d = (((x ^ y) & 15) as u8).saturating_add(6);
+            dst[idx].r = dst[idx].r.saturating_add(d);
+            dst[idx].g = dst[idx].g.saturating_sub(d / 2);
+        }
+    }
+    let ia = Img::new(src, w, h);
+    let ib = Img::new(dst, w, h);
+
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let params = ButteraugliParams::default().with_numerics(numerics);
+        let full = butteraugli(ia.as_ref(), ib.as_ref(), &params).unwrap();
+        for halo in [64usize, 65, 67] {
+            let cfg = ButteraugliStripConfig::with_halo_rows(halo);
+            let strip =
+                butteraugli_strip_with_config(ia.as_ref(), ib.as_ref(), &params, 64, cfg).unwrap();
+            let max_bound = if cfg!(feature = "iir-blur") && numerics == Numerics::Fast {
+                1e-4
+            } else {
+                1e-6
+            };
+            assert!(
+                (full.score - strip.score).abs() <= max_bound,
+                "{numerics:?} halo={halo}: strip {:.6} vs full {:.6} (diff {:.3e})",
+                strip.score,
+                full.score,
+                (full.score - strip.score).abs()
+            );
+            assert!(
+                (full.pnorm_3 - strip.pnorm_3).abs() <= max_bound,
+                "{numerics:?} halo={halo}: pnorm_3 strip {:.6} vs full {:.6}",
+                strip.pnorm_3,
+                full.pnorm_3
+            );
+        }
+    }
+}
+
+#[test]
+fn strip_max_u32_height_does_not_overflow() {
+    let src = Img::new(gradient_rgb8(32, 32, 1), 32, 32);
+    let dst = Img::new(gradient_rgb8(32, 32, 2), 32, 32);
+    let params = ButteraugliParams::default();
+    let full = butteraugli(src.as_ref(), dst.as_ref(), &params).unwrap();
+    let strip = butteraugli_strip(src.as_ref(), dst.as_ref(), &params, u32::MAX).unwrap();
+    assert_eq!(full.score.to_bits(), strip.score.to_bits());
+}
+
+#[cfg(feature = "iir-blur")]
+#[test]
+fn strip_single_resolution_uses_the_requested_odd_halo() {
+    use butteraugli::{ButteraugliStripConfig, butteraugli_strip_with_config};
+
+    let (w, h, step, halo) = (256, 271, 64, 65);
+    let src = gradient_rgb8(w, h, 3);
+    let dst = gradient_rgb8(w, h, 21);
+    let params = ButteraugliParams::default()
+        .with_single_resolution(true)
+        .with_compute_diffmap(true);
+    let actual = butteraugli_strip_with_config(
+        Img::new(&src[..], w, h),
+        Img::new(&dst[..], w, h),
+        &params,
+        step as u32,
+        ButteraugliStripConfig::with_halo_rows(halo),
+    )
+    .unwrap()
+    .diffmap
+    .unwrap();
+
+    // The third strip is the first whose requested upper halo starts on an
+    // odd row. In single-resolution mode this is the whole IIR filter window.
+    let stripe_y = 2 * step;
+    let y0 = stripe_y - halo;
+    let y1 = stripe_y + step + halo;
+    let expected = butteraugli(
+        Img::new(&src[y0 * w..y1 * w], w, y1 - y0),
+        Img::new(&dst[y0 * w..y1 * w], w, y1 - y0),
+        &params,
+    )
+    .unwrap()
+    .diffmap
+    .unwrap();
+    let actual = &actual.buf()[stripe_y * w..(stripe_y + step) * w];
+    let expected = &expected.buf()[halo * w..(halo + step) * w];
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+    );
+}

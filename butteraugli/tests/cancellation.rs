@@ -398,3 +398,54 @@ fn reference_compare_linear_planar_with_stop_unstoppable_matches_plain() {
     assert_eq!(plain.score, stopped.score);
     assert_eq!(plain.pnorm_3, stopped.pnorm_3);
 }
+
+#[test]
+fn precancelled_stop_bails_before_finiteness_scan() {
+    let (w, h) = (16usize, 16usize);
+    let a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+    let mut b = a.clone();
+    b[0].r = f32::NAN;
+    let ia = Img::new(a.clone(), w, h);
+    let ib = Img::new(b.clone(), w, h);
+    let params = ButteraugliParams::default();
+    let stop = almost_enough::Stopper::cancelled();
+
+    assert!(matches!(
+        butteraugli_linear_with_stop(ia.as_ref(), ib.as_ref(), &params, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+    assert!(matches!(
+        butteraugli_linear_strip_with_stop(ia.as_ref(), ib.as_ref(), &params, 8, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+
+    let a_flat: Vec<f32> = a.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+    let b_flat: Vec<f32> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+    let bref = ButteraugliReference::new_linear(&a_flat, w, h, params.clone()).unwrap();
+    assert!(matches!(
+        bref.compare_linear_with_stop(&b_flat, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+    assert!(matches!(
+        bref.compare_linear_imgref_with_stop(ib.as_ref(), &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+    assert!(matches!(
+        bref.compare_linear_strip_with_stop(&b_flat, 8, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+    assert!(matches!(
+        bref.compare_strip_linear_imgref_with_stop(ib.as_ref(), 8, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+
+    let plane = vec![0.5f32; w * h];
+    let mut bad_plane = plane.clone();
+    bad_plane[0] = f32::NAN;
+    let pref =
+        ButteraugliReference::new_linear_planar(&plane, &plane, &plane, w, h, w, params).unwrap();
+    assert!(matches!(
+        pref.compare_linear_planar_with_stop(&bad_plane, &plane, &plane, w, &stop),
+        Err(ButteraugliError::Cancelled(_))
+    ));
+}

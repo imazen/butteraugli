@@ -235,7 +235,11 @@ impl Metric for ButteraugliMetric {
             .with_config("hf_asymmetry", format!("{}", self.params.hf_asymmetry()))
             .with_config("xmul", format!("{}", self.params.xmul()))
             .with_config("single_resolution", self.params.single_resolution())
-            .with_config("iir_blur", cfg!(feature = "iir-blur"))
+            .with_config(
+                "iir_blur",
+                cfg!(feature = "iir-blur")
+                    && self.params.numerics() != crate::Numerics::LibjxlExact,
+            )
     }
     fn primary_map_key(&self) -> Option<&str> {
         Some(Self::MAP_KEY)

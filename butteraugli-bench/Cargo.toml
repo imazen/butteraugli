@@ -12,10 +12,11 @@ fmetrics-ffi = []
 cc = "1.4.4"
 
 [dependencies]
-# `internals` exposes blur/malta/image so benches/kernel_tiers.rs can measure
-# individual kernels. The end-to-end bench cannot show a single kernel losing
-# to its own scalar fallback -- the faster kernels average it away.
-butteraugli = { workspace = true, features = ["internals"] }
+# `__bench` re-exports blur/malta/image kernel entry points so
+# benches/kernel_tiers.rs can measure individual kernels. The end-to-end bench
+# cannot show a single kernel losing to its own scalar fallback -- the faster
+# kernels average it away.
+butteraugli = { workspace = true, features = ["__bench"] }
 butteraugli-published = { package = "butteraugli", version = "=0.9.3" }
 rayon = { workspace = true }
 linear-srgb = "0.6.12"

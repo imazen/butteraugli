@@ -20,7 +20,7 @@ fn exported_rgb_supports_the_linear_reference_api() {
     let (source_flat, target_flat) = (flat(&source), flat(&target));
     let source = Img::new(source, w, h);
     let target = Img::new(target, w, h);
-    let params = ButteraugliParams::default();
+    let params = ButteraugliParams::default().with_compute_diffmap(true);
     let typed = ButteraugliReference::from_linear(source.as_ref(), params.clone()).unwrap();
     let flat = ButteraugliReference::new_linear(&source_flat, w, h, params).unwrap();
     let actual = typed.compare_linear_imgref(target.as_ref()).unwrap();

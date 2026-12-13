@@ -256,7 +256,12 @@ impl StripReducer {
             })
         .powf(1.0 / 12.0);
         let pnorm_3 = (v0 + v1 + v2) / 3.0;
-        (self.max_val as f64, pnorm_3)
+        let score = if pnorm_3.is_nan() {
+            f64::NAN
+        } else {
+            self.max_val as f64
+        };
+        (score, pnorm_3)
     }
 }
 
@@ -293,9 +298,8 @@ pub fn butteraugli_strip(
 /// Like [`butteraugli_strip`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary); the per-strip diffmap kernels are never
-/// interrupted mid-strip. If the token signals a stop, returns
+/// Checks `stop` before input conversion, at each strip boundary, and
+/// during the per-strip diffmap computation. A stopped call returns
 /// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
@@ -363,6 +367,8 @@ fn butteraugli_strip_with_config_and_stop(
         .and_then(|wh| wh.checked_mul(3))
         .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
 
+    stop.check().map_err(ButteraugliError::Cancelled)?;
+
     let linear1 = crate::exact::srgb_imgref(img1, params.numerics());
     let linear2 = crate::exact::srgb_imgref(img2, params.numerics());
 
@@ -401,9 +407,8 @@ pub fn butteraugli_linear_strip(
 /// Like [`butteraugli_linear_strip`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary); the per-strip diffmap kernels are never
-/// interrupted mid-strip. If the token signals a stop, returns
+/// Checks `stop` before input conversion, at each strip boundary, and
+/// during the per-strip diffmap computation. A stopped call returns
 /// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
@@ -487,6 +492,8 @@ fn butteraugli_linear_strip_with_config_and_stop(
         .and_then(|wh| wh.checked_mul(3))
         .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
 
+    stop.check().map_err(ButteraugliError::Cancelled)?;
+
     let linear1 = imgref_rgbf32_to_f32_vec(img1);
     let linear2 = imgref_rgbf32_to_f32_vec(img2);
     check_finite_f32(&linear1, "linear rgb1")?;
@@ -535,9 +542,8 @@ fn validate_image_pair(
 /// strip's rows (with halo), accumulates the strip's interior into a
 /// single max + p-norm reducer, and produces the final score.
 ///
-/// `stop` is checked once per strip, at the top of the strip loop (the
-/// outermost per-strip boundary) — never inside the per-strip diffmap
-/// kernels. A `cancel()` is therefore honoured at strip granularity.
+/// The walker checks `stop` at each strip boundary and passes it through
+/// to the diffmap computation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_strip_walker_linear(
     rgb1: &[f32],
@@ -559,20 +565,30 @@ pub(crate) fn run_strip_walker_linear(
 
     let mut y = 0usize;
     while y < height {
-        // Cooperative cancellation: outermost per-strip boundary — checked
-        // before this strip's diffmap is computed, never inside the kernels.
+        // Check before preparing each strip. Its kernels also receive the stop.
         stop.check().map_err(ButteraugliError::Cancelled)?;
 
-        let mut next_y = (y + strip_height).next_multiple_of(STRIP_ALIGNMENT);
+        let raw_next = y.saturating_add(strip_height);
+        let mut next_y = if raw_next >= height {
+            height
+        } else {
+            raw_next.next_multiple_of(STRIP_ALIGNMENT)
+        };
         if next_y >= height || height - next_y < STRIP_ALIGNMENT {
             next_y = height;
         }
         let interior_start = y;
         let interior_end = next_y;
-        let halo_above = halo.min(interior_start);
-        let halo_below = halo.min(height - interior_end);
-        let strip_y0 = interior_start - halo_above;
-        let strip_y1 = interior_end + halo_below;
+        let mut strip_y0 = interior_start - halo.min(interior_start);
+        let strip_y1 = interior_end + halo.min(height - interior_end);
+        if !params.single_resolution()
+            && width >= diff::MIN_SIZE_FOR_SUBSAMPLE
+            && strip_y1 - strip_y0 >= diff::MIN_SIZE_FOR_SUBSAMPLE
+        {
+            // Match the whole-image 2×2 downsample's phase. Preserve the
+            // requested window for strips that have no half-resolution pass.
+            strip_y0 -= strip_y0 % STRIP_ALIGNMENT;
+        }
         let strip_h_full = strip_y1 - strip_y0;
 
         let rgb_offset = strip_y0 * width * 3;
@@ -631,7 +647,7 @@ pub(crate) fn run_strip_walker_linear(
         reducer.finalise::<false>(total_pixels)
     };
 
-    if !score.is_finite() {
+    if !score.is_finite() || !pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
     }
 
@@ -670,15 +686,15 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_strip`].
     ///
-    /// `stop` is checked once per strip, at the outermost per-strip boundary
-    /// of the strip walker, before that strip's diffmap is computed; a
-    /// cancelled token returns [`ButteraugliError::Cancelled`].
+    /// Checks `stop` before input preparation, at each strip boundary, and
+    /// during diffmap computation. A stopped call returns
+    /// [`ButteraugliError::Cancelled`].
     /// [`enough::Unstoppable`] makes this behave identically to
     /// [`Self::compare_strip`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_strip`], plus [`ButteraugliError::Cancelled`] if
-    /// `stop` signals cancellation between strips.
+    /// `stop` signals cancellation.
     pub fn compare_strip_with_stop(
         &self,
         rgb: &[u8],
@@ -735,6 +751,7 @@ impl ButteraugliReference {
                 height: MIN_STRIP_HEIGHT,
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         // 0.9.4: source materialisation is owned. `Srgb`-stored
         // references (the common path from `new()`) re-derive the
         // linear bytes via the LUT used elsewhere in the pipeline;
@@ -783,15 +800,15 @@ impl ButteraugliReference {
 
     /// Cancellable variant of [`Self::compare_linear_strip`].
     ///
-    /// `stop` is checked once per strip, at the outermost per-strip boundary
-    /// of the strip walker, before that strip's diffmap is computed; a
-    /// cancelled token returns [`ButteraugliError::Cancelled`].
+    /// Checks `stop` before input preparation, at each strip boundary, and
+    /// during diffmap computation. A stopped call returns
+    /// [`ButteraugliError::Cancelled`].
     /// [`enough::Unstoppable`] makes this behave identically to
     /// [`Self::compare_linear_strip`] at zero cost.
     ///
     /// # Errors
     /// As [`Self::compare_linear_strip`], plus [`ButteraugliError::Cancelled`]
-    /// if `stop` signals cancellation between strips.
+    /// if `stop` signals cancellation.
     pub fn compare_linear_strip_with_stop(
         &self,
         rgb: &[f32],
@@ -853,6 +870,7 @@ impl ButteraugliReference {
                 height: MIN_STRIP_HEIGHT,
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         check_finite_f32(rgb, "compare_linear_strip rgb")?;
         // 0.9.4: see compare_strip for source-materialisation rationale.
         let linear1 = self
@@ -902,7 +920,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// As [`Self::compare_strip_srgb`], plus [`ButteraugliError::Cancelled`]
-    /// if `stop` signals cancellation between strips.
+    /// if `stop` signals cancellation.
     pub fn compare_strip_srgb_with_stop(
         &self,
         img: ImgRef<RGB8>,
@@ -917,6 +935,7 @@ impl ButteraugliReference {
                 h2: img.height(),
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         let linear = crate::exact::srgb_imgref(img, self.params().numerics());
         self.compare_linear_strip_with_stop(&linear, strip_height, stop)
     }
@@ -959,6 +978,7 @@ impl ButteraugliReference {
                 h2: img.height(),
             });
         }
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         let linear = imgref_rgbf32_to_f32_vec(img);
         check_finite_f32(&linear, "linear rgb")?;
         self.compare_linear_strip_with_stop(&linear, strip_height, stop)

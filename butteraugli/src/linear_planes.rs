@@ -46,7 +46,8 @@
 //! `butteraugli_main` uses. Values above `1.0` are accepted and map above the
 //! intensity target; for HDR content scale your planes so `1.0` is the
 //! mastering/display peak and set the intensity target to that peak in nits.
-//! Negative values are clamped to `0.0` inside the opsin stage.
+//! Post-matrix opsin absorbances are clamped to libjxl's positive minimum
+//! biases (raw negative RGB inputs are not individually clamped to `0.0`).
 //!
 //! # Usage
 //!
@@ -546,8 +547,8 @@ impl ScorerBuilder {
     }
 
     /// Produce [`Scores::diffmap`] on every score call. Default `false`
-    /// (cheaper — the internal diffmap is still built and reduced, but is
-    /// freed rather than copied out).
+    /// (cheaper — whole-image comparisons stream the score reduction without
+    /// allocating a full-resolution diffmap).
     #[must_use]
     pub fn with_diffmap(mut self, diffmap: bool) -> Self {
         self.diffmap = diffmap;
@@ -748,10 +749,10 @@ impl Scorer {
 
     /// Cancellable [`Scorer::score`].
     ///
-    /// `stop` is polled at the outermost per-scale boundary in whole-image
-    /// mode and once per strip in strip mode — before any per-pixel work in
-    /// each case. A cancelled token returns
-    /// [`ButteraugliError::Cancelled`]. [`enough::Unstoppable`] costs nothing.
+    /// `stop` is polled before input preparation, between pipeline stages,
+    /// at each strip boundary in strip mode, and every 64 rows inside kernel
+    /// passes. A cancelled token returns [`ButteraugliError::Cancelled`].
+    /// [`enough::Unstoppable`] costs nothing.
     ///
     /// # Errors
     /// As [`Scorer::score`], plus [`ButteraugliError::Cancelled`].
@@ -761,6 +762,7 @@ impl Scorer {
         stop: &dyn Stop,
     ) -> Result<Scores, ButteraugliError> {
         self.check_compatible(distorted)?;
+        stop.check().map_err(ButteraugliError::Cancelled)?;
         match &self.backing {
             // `compare_linear_planar_impl` skips the buffer-size and
             // finiteness validation that the public `compare_linear_planar*`
@@ -778,17 +780,13 @@ impl Scorer {
                     stop,
                 )
                 .and_then(|r| {
-                    if r.score.is_finite() {
+                    if r.score.is_finite() && r.pnorm_3.is_finite() {
                         Ok(r)
                     } else {
                         Err(ButteraugliError::NonFiniteResult)
                     }
                 })
                 .map(|r| {
-                    // The warm-reference path always materialises a diffmap
-                    // internally and hands it back regardless of
-                    // `compute_diffmap`. This API promises a diffmap only
-                    // when one was asked for, so drop it otherwise.
                     let mut s = Scores::from_result(r);
                     if !self.diffmap {
                         s.diffmap = None;
@@ -844,7 +842,7 @@ impl Scorer {
                     diffmap_out,
                     &enough::Unstoppable,
                 )?;
-                if !max_norm.is_finite() {
+                if !max_norm.is_finite() || !pnorm_3.is_finite() {
                     return Err(ButteraugliError::NonFiniteResult);
                 }
                 Ok(Scores {
@@ -913,7 +911,7 @@ impl core::fmt::Debug for Scorer {
 
 /// Strip config for the given mode — kept so the mapping onto the default
 /// API's [`ButteraugliStripConfig`] is one obvious line in
-/// `docs/MIGRATION_0.9.4.md`.
+/// `docs/MIGRATION_0.10.md`.
 impl From<StripMode> for ButteraugliStripConfig {
     fn from(mode: StripMode) -> Self {
         Self::with_halo_rows(mode.halo_rows)

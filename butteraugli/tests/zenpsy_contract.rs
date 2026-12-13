@@ -607,3 +607,17 @@ fn banded_planar_input_matches_borrowed_planar_bit_exactly() {
         assert_eq!(both, expected, "{numerics:?} banded both");
     }
 }
+
+#[test]
+fn exact_metric_id_never_reports_iir_blur_true() {
+    let exact = ButteraugliMetric::with_params(
+        ButteraugliParams::default().with_numerics(Numerics::LibjxlExact),
+    );
+    let id = exact.id();
+    let iir_entry = id
+        .config()
+        .iter()
+        .find(|(k, _)| k.as_ref() == "iir_blur")
+        .map(|(_, v)| v.as_ref());
+    assert_eq!(iir_entry, Some("false"));
+}

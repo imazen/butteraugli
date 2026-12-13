@@ -54,8 +54,9 @@
 //! convention used by libjxl's `butteraugli_main`). Linear values above
 //! `1.0` are accepted and map above `intensity_target` nits; for HDR
 //! content, scale your data so `1.0` is the mastering/display peak and set
-//! `intensity_target` to that peak in nits. Negative values are clamped to
-//! `0.0` inside the opsin stage; NaN/Inf inputs are rejected with
+//! `intensity_target` to that peak in nits. Post-matrix opsin absorbances are
+//! clamped to libjxl's positive minimum biases (raw negative RGB inputs are not
+//! individually clamped to `0.0`); NaN/Inf inputs are rejected with
 //! [`ButteraugliError::NonFiniteResult`].
 //!
 //! ## Features
@@ -64,24 +65,17 @@
 //! - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it)
 //! - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution — faster on
 //!   non-AVX-512 hardware but NOT score-parity with libjxl; off by default
-//! - **`unsafe-performance`**: unchecked indexing in hot loops (pre-validated ranges)
-//! - **`forbid-unsafe`**: forbid all unsafe code, overriding `unsafe-performance`
 //! - **`linear-planes`**: the `linear_planes` module — a small, documented,
 //!   supported API for callers holding planar linear-light `f32` planes
 //!   (typed strided inputs, a reference builder for repeated scoring,
 //!   explicit resolution/strip modes, max-norm + 3-norm + optional diffmap)
-//! - **`internals`**: expose internal modules for testing/benchmarking
-//!   (unstable, no compatibility promise — prefer `linear-planes`)
 //!
 //! ## References
 //!
 //! - <https://github.com/google/butteraugli>
 //! - <https://github.com/libjxl/libjxl>
 
-#![cfg_attr(
-    not(all(feature = "unsafe-performance", not(feature = "forbid-unsafe"))),
-    forbid(unsafe_code)
-)]
+#![forbid(unsafe_code)]
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 // `(a + b) * 0.5` is the literal libjxl formula at every site that trips this
@@ -133,12 +127,8 @@
 // TODO(post-iir-blur): migrate per archmage 0.9.20 deprecation notes, then remove.
 #![allow(deprecated)]
 
-// Internal modules - exposed with "internals" feature for testing/benchmarking.
-// The pub(crate) variants allow dead_code because these modules contain items
-// that are only reachable via the "internals" feature or cpp-parity tests.
-#[cfg(feature = "internals")]
-pub mod blur;
-#[cfg(not(feature = "internals"))]
+// Internal modules. They allow dead_code where some items are only reachable
+// via the crate-internal `__bench` re-export or the local cpp-parity tests.
 #[allow(dead_code)]
 pub(crate) mod blur;
 
@@ -146,34 +136,19 @@ pub(crate) mod blur;
 #[allow(dead_code)]
 pub(crate) mod blur_iir;
 
-#[cfg(feature = "internals")]
-pub mod consts;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod consts;
 
 mod diff;
 
-#[cfg(feature = "internals")]
-pub mod image;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod image;
 
-#[cfg(feature = "internals")]
-pub mod malta;
-#[cfg(not(feature = "internals"))]
 pub(crate) mod malta;
 
-#[cfg(feature = "internals")]
-pub mod mask;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod mask;
 
-#[cfg(feature = "internals")]
-pub mod opsin;
-#[cfg(not(feature = "internals"))]
 #[allow(dead_code)]
 pub(crate) mod opsin;
 
@@ -209,10 +184,19 @@ pub use strip::{
     butteraugli_strip_with_config, butteraugli_strip_with_stop,
 };
 
-#[cfg(feature = "internals")]
-pub mod psycho;
-#[cfg(not(feature = "internals"))]
 pub(crate) mod psycho;
+
+/// Crate-internal kernel surface for the unpublished in-repo
+/// `butteraugli-bench` per-kernel benchmarks. `#[doc(hidden)]`, unstable, and
+/// not part of the supported API — every item here may change or vanish with
+/// any internal refactor.
+#[cfg(feature = "__bench")]
+#[doc(hidden)]
+pub mod __bench {
+    pub use crate::blur::{blur_mirrored_5x5, gaussian_blur};
+    pub use crate::image::{BufferPool, ImageF};
+    pub use crate::malta::malta_diff_map;
+}
 
 // Re-export imgref and rgb types for convenience
 pub use imgref::{Img, ImgRef, ImgVec};
@@ -247,8 +231,7 @@ fn reflect_index(i: usize, n: usize) -> usize {
 /// passes need ≥8 px). Returns `None` when the image is already ≥ `min`
 /// on both axes (the caller scores the borrow directly) or is empty. The
 /// original pixels occupy the top-left `w × h` region of the result, so
-/// a diffmap computed on the padded image can be cropped back with
-/// [`crop_diffmap`].
+/// a diffmap computed on the padded image can be cropped back before scoring.
 fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -267,17 +250,6 @@ fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> 
         }
     }
     Some(Img::new(out, pw, ph))
-}
-
-/// Crop a per-pixel diffmap back to the logical `w × h` (top-left
-/// sub-rectangle) after the inputs were reflect-padded by
-/// [`reflect_pad_to_min`]. No-op when already the requested size.
-fn crop_diffmap(dm: ImgVec<f32>, w: usize, h: usize) -> ImgVec<f32> {
-    if dm.width() == w && dm.height() == h {
-        return dm;
-    }
-    let (buf, cw, ch) = dm.as_ref().sub_image(0, 0, w, h).to_contiguous_buf();
-    Img::new(buf.into_owned(), cw, ch)
 }
 
 /// Error type for butteraugli operations.
@@ -756,8 +728,7 @@ impl ButteraugliResult {
 /// "Input scaling" notes).
 ///
 /// Images smaller than 8×8 (down to 1×1) are reflect(mirror)-padded up to
-/// the 8×8 floor and scored; the returned diffmap is cropped back to the
-/// input dimensions.
+/// the 8×8 floor. Scores and the optional diffmap cover the input pixels.
 ///
 /// # Arguments
 /// * `img1` - First image (sRGB, supports stride via ImgRef)
@@ -796,11 +767,10 @@ pub fn butteraugli(
 /// Like [`butteraugli`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once at the outermost per-scale boundary of the core
-/// compute (before any of the multi-scale processing blocks run); the
-/// per-pixel kernels are never interrupted mid-scale. If the token signals a
-/// stop, returns [`ButteraugliError::Cancelled`] carrying the
-/// [`enough::StopReason`].
+/// `stop` is checked before input conversion, between pipeline stages, and at
+/// 64-row intervals inside the image-processing stages (never inside per-pixel
+/// inner loops). If the token signals a stop, returns
+/// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
 /// what [`butteraugli`] does — it is zero-cost).
@@ -839,22 +809,21 @@ pub fn butteraugli_with_stop(
         return Err(ButteraugliError::DimensionMismatch { w1, h1, w2, h2 });
     }
 
-    // Reject dimensions that would overflow `width * height * 3` (the
-    // interleaved RGB element count). On 32-bit targets this is reachable with
-    // benign-looking sizes; on 64-bit it can be reached when `imgref::Img` was
-    // built from a stride that truncated. Matches the check in
-    // `ButteraugliReference::new`.
-    w1.checked_mul(h1).and_then(|wh| wh.checked_mul(3)).ok_or(
+    // Reject dimensions that would overflow `width * height * 3` (including
+    // after reflect-padding sub-8px inputs up to the 8px floor).
+    let (pw, ph) = (w1.max(8), h1.max(8));
+    pw.checked_mul(ph).and_then(|wh| wh.checked_mul(3)).ok_or(
         ButteraugliError::DimensionOverflow {
             width: w1,
             height: h1,
         },
     )?;
 
+    stop.check().map_err(ButteraugliError::Cancelled)?;
+
     // Reflect(mirror)-pad sub-8px inputs up to the 8×8 floor so a small
     // image scores down to 1×1 instead of erroring. NO-OP at ≥8px
-    // (scores the borrows directly); the diffmap is cropped back to the
-    // logical extent below.
+    // (scores the borrows directly); reduce over the original dimensions.
     let pad1 = reflect_pad_to_min(img1, 8);
     let pad2 = reflect_pad_to_min(img2, 8);
     let (i1, i2) = match (pad1.as_ref(), pad2.as_ref()) {
@@ -862,19 +831,16 @@ pub fn butteraugli_with_stop(
         _ => (img1, img2),
     };
 
-    let result = diff::compute_butteraugli_imgref(i1, i2, params, params.compute_diffmap, stop)?;
+    let result = diff::compute_butteraugli_imgref(i1, i2, (w1, h1), params, stop)?;
 
-    if !result.score.is_finite() {
+    if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
     }
 
     Ok(ButteraugliResult {
         score: result.score,
         pnorm_3: result.pnorm_3,
-        diffmap: result
-            .diffmap
-            .map(image::ImageF::into_imgvec)
-            .map(|dm| crop_diffmap(dm, w1, h1)),
+        diffmap: result.diffmap.map(image::ImageF::into_imgvec),
     })
 }
 
@@ -886,14 +852,15 @@ pub fn butteraugli_with_stop(
 /// **Scaling contract:** linear `1.0` maps to
 /// [`ButteraugliParams::intensity_target`] nits (default `80.0` = SDR).
 /// Values above `1.0` are accepted and map proportionally above
-/// `intensity_target`; negatives are clamped to `0.0` in the opsin stage;
-/// NaN/Inf pixels are rejected with [`ButteraugliError::NonFiniteResult`].
+/// `intensity_target`; post-matrix opsin absorbances are clamped to libjxl's
+/// positive minimum biases (raw negative RGB values are not individually
+/// clamped to `0.0`); NaN/Inf pixels are rejected with
+/// [`ButteraugliError::NonFiniteResult`].
 /// For HDR, scale your data so `1.0` is the mastering/display peak and set
 /// `intensity_target` to that peak in nits.
 ///
 /// Images smaller than 8×8 (down to 1×1) are reflect(mirror)-padded up to
-/// the 8×8 floor and scored; the returned diffmap is cropped back to the
-/// input dimensions.
+/// the 8×8 floor. Scores and the optional diffmap cover the input pixels.
 ///
 /// # Arguments
 /// * `img1` - First image (linear RGB, `1.0` = `intensity_target` nits)
@@ -919,11 +886,10 @@ pub fn butteraugli_linear(
 /// Like [`butteraugli_linear`], but cooperatively cancellable via an
 /// [`enough::Stop`] token.
 ///
-/// `stop` is checked once at the outermost per-scale boundary of the core
-/// compute (before any of the multi-scale processing blocks run); the
-/// per-pixel kernels are never interrupted mid-scale. If the token signals a
-/// stop, returns [`ButteraugliError::Cancelled`] carrying the
-/// [`enough::StopReason`].
+/// `stop` is checked before input conversion, between pipeline stages, and at
+/// 64-row intervals inside the image-processing stages (never inside per-pixel
+/// inner loops). If the token signals a stop, returns
+/// [`ButteraugliError::Cancelled`] carrying the [`enough::StopReason`].
 ///
 /// Pass [`enough::Unstoppable`] for a non-cancellable call (this is exactly
 /// what [`butteraugli_linear`] does — it is zero-cost).
@@ -963,14 +929,17 @@ pub fn butteraugli_linear_with_stop(
         return Err(ButteraugliError::DimensionMismatch { w1, h1, w2, h2 });
     }
 
-    // Reject dimensions that would overflow `width * height * 3`. See the
-    // matching check in `butteraugli` above.
-    w1.checked_mul(h1).and_then(|wh| wh.checked_mul(3)).ok_or(
+    // Reject dimensions that would overflow `width * height * 3` (including
+    // after reflect-padding sub-8px inputs up to the 8px floor).
+    let (pw, ph) = (w1.max(8), h1.max(8));
+    pw.checked_mul(ph).and_then(|wh| wh.checked_mul(3)).ok_or(
         ButteraugliError::DimensionOverflow {
             width: w1,
             height: h1,
         },
     )?;
+
+    stop.check().map_err(ButteraugliError::Cancelled)?;
 
     check_finite_rgb_imgref(img1)?;
     check_finite_rgb_imgref(img2)?;
@@ -984,20 +953,16 @@ pub fn butteraugli_linear_with_stop(
         _ => (img1, img2),
     };
 
-    let result =
-        diff::compute_butteraugli_linear_imgref(i1, i2, params, params.compute_diffmap, stop)?;
+    let result = diff::compute_butteraugli_linear_imgref(i1, i2, (w1, h1), params, stop)?;
 
-    if !result.score.is_finite() {
+    if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
     }
 
     Ok(ButteraugliResult {
         score: result.score,
         pnorm_3: result.pnorm_3,
-        diffmap: result
-            .diffmap
-            .map(image::ImageF::into_imgvec)
-            .map(|dm| crop_diffmap(dm, w1, h1)),
+        diffmap: result.diffmap.map(image::ImageF::into_imgvec),
     })
 }
 
@@ -1677,5 +1642,89 @@ mod tests {
             matches!(err, ButteraugliError::DimensionOverflow { .. }),
             "expected DimensionOverflow, got {err:?}",
         );
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn test_thin_image_rejects_padded_dimension_overflow() {
+        let width = usize::MAX / 8 + 1;
+        // The padded pixel count overflows before either view can read data.
+        let srgb = ImgRef::new_stride(&[] as &[RGB8], width, 1, width);
+        let linear = ImgRef::new_stride(&[] as &[RGB<f32>], width, 1, width);
+        let params = ButteraugliParams::default();
+        for result in [
+            butteraugli(srgb, srgb, &params),
+            butteraugli_linear(linear, linear, &params),
+        ] {
+            assert!(
+                matches!(result, Err(ButteraugliError::DimensionOverflow { .. })),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_finite_overflow_nan_is_rejected_not_swallowed_as_zero() {
+        let (w, h) = (16, 16);
+        let mut a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        let mut b = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        a[8 * w + 8] = RGB::new(1e25, 0.0, 0.0);
+        b[8 * w + 8] = RGB::new(0.0, 1e25, 0.0);
+        let ia = Img::new(a.clone(), w, h);
+        let ib = Img::new(b.clone(), w, h);
+
+        for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+            for compute_diffmap in [false, true] {
+                let params = ButteraugliParams::default()
+                    .with_numerics(numerics)
+                    .with_compute_diffmap(compute_diffmap);
+                let err = butteraugli_linear(ia.as_ref(), ib.as_ref(), &params)
+                    .expect_err("internal overflow NaN must not return Ok(0.0)");
+                assert!(
+                    matches!(err, ButteraugliError::NonFiniteResult),
+                    "{numerics:?} map={compute_diffmap}: got {err:?}"
+                );
+            }
+        }
+
+        let strip_err =
+            butteraugli_linear_strip(ia.as_ref(), ib.as_ref(), &ButteraugliParams::default(), 8)
+                .expect_err("strip overflow NaN must be rejected");
+        assert!(matches!(strip_err, ButteraugliError::NonFiniteResult));
+
+        let a_flat: Vec<f32> = a.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let b_flat: Vec<f32> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let bref =
+            ButteraugliReference::new_linear(&a_flat, w, h, ButteraugliParams::default()).unwrap();
+        assert!(matches!(
+            bref.compare_linear(&b_flat),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
+
+        let r1: Vec<f32> = a.iter().map(|p| p.r).collect();
+        let g1: Vec<f32> = a.iter().map(|p| p.g).collect();
+        let b1: Vec<f32> = a.iter().map(|p| p.b).collect();
+        let r2: Vec<f32> = b.iter().map(|p| p.r).collect();
+        let g2: Vec<f32> = b.iter().map(|p| p.g).collect();
+        let b2: Vec<f32> = b.iter().map(|p| p.b).collect();
+        let pref = ButteraugliReference::new_linear_planar(
+            &r1,
+            &g1,
+            &b1,
+            w,
+            h,
+            w,
+            ButteraugliParams::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pref.compare_linear_planar(&r2, &g2, &b2, w),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
+        let mut dm = Vec::new();
+        assert!(matches!(
+            pref.compare_linear_planar_into(&r2, &g2, &b2, w, &mut dm),
+            Err(ButteraugliError::NonFiniteResult)
+        ));
     }
 }

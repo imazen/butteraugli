@@ -22,9 +22,7 @@ exclude = [
 ]
 
 # docs.rs builds the default feature set unless told otherwise, which would
-# hide the `linear-planes` module from published docs. `internals` is left off
-# — it is unstable by contract and 125 items of implementation detail would
-# drown the supported surface.
+# hide the `linear-planes` module from published docs.
 [package.metadata.docs.rs]
 features = ["linear-planes", "zenpsy", "jxl-xyb"]
 rustdoc-args = ["--cfg", "docsrs"]
@@ -45,19 +43,11 @@ linear-planes = []
 jxl-xyb = []
 # Optional zenpsy-api 0.1 adapter (zenpixels 0.6 frames).
 zenpsy = ["dep:zenpsy-api"]
-# Expose internal modules (blur/consts/image/malta/mask/opsin/psycho) for
-# testing/benchmarking. UNSTABLE — no compatibility promise, contents change
-# with any internal refactor. Prefer `linear-planes`, which covers the planar
-# linear-light use case with a documented contract. See CHANGELOG
-# "QUEUED BREAKING CHANGES".
-internals = []
-# Use unchecked indexing in hot loops (Malta filters) for ~6% fewer instructions.
-# Safety: each function pre-validates the full access range with an assert!().
-unsafe-performance = []
-# Forbid all unsafe code. Overrides `unsafe-performance` wherever it is enabled
-# in the dependency graph: with both features, the crate builds the safe paths
-# under `#![forbid(unsafe_code)]`.
-forbid-unsafe = []
+# Crate-internal benchmarking surface for the unpublished in-repo
+# butteraugli-bench crate: re-exports exactly the kernel entry points the
+# per-kernel benches measure, behind #[doc(hidden)] with no compatibility
+# promise. Not part of the supported API.
+__bench = []
 # Multi-threaded parallelism via rayon. Enabled by default.
 rayon = ["dep:rayon"]
 # AVX-512 runtime dispatch (code paths compiled but only used if CPU supports).
@@ -81,6 +71,11 @@ corpus-tests = []
 # cpp-parity feature only available locally (requires jpegli-internals-sys which is not published)
 # Enable via: cargo test --features cpp-parity (after setting up local path in .cargo/config.toml)
 # cpp-parity = ["dep:jpegli-internals-sys"]
+# NOTE (0.10.0): the cpp-parity test sources predate the internals removal and
+# reference the removed butteraugli::{opsin,blur,image} modules as well as stale
+# kernel signatures — they are bit-rotted and do not compile even when the local
+# dependency is wired up. They are kept as a revival reference only; reviving
+# them means porting to the doc(hidden) __bench surface or the public API.
 
 [lints.rust]
 # cpp-parity tests check for a feature not published to crates.io

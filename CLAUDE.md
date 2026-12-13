@@ -116,46 +116,29 @@ it is an image-buffer admission estimate, not a hard RSS ceiling.
 `planar_memory_estimate` tests resolution boundaries, overflow and repeated
 strided comparisons; these retained-storage tests do not measure transient RSS.
 
-## Release state (2026-08-28 audit — supersedes the 2026-06-10 one)
+## Release state (2026-12-12)
 
-- **Latest published = 0.9.3** (crates.io + GH release v0.9.3). The in-tree workspace
-  version is 0.9.4 (bumped in 3e41f32) but 0.9.4 has NEVER been published — no tag, no
-  GH release, not on crates.io. zenmetrics already pins `butteraugli = "0.9.4"` with a
-  path patch, so publishing 0.9.4 unblocks its crates.io resolution.
-- **0.9.4 is prepped but not released.** Full checklist, every verification command with
-  its measured result, and the maintainer-only steps: `docs/RELEASE_0.9.4.md`.
-- **cargo-semver-checks vs 0.9.3 is NOT unconditionally clean** — the 2026-06-10 note
-  claiming "additive only" was measured on the default feature set only:
-  - `--default-features`: 196/196 pass, "no semver update required". The default
-    surface is compatible.
-  - all features: 1 major failure, `pub_module_level_const_missing` —
-    `consts::XYB_OPSIN_ABSORBANCE_MATRIX`, `XYB_OPSIN_ABSORBANCE_BIAS`,
-    `XYB_NEG_OPSIN_ABSORBANCE_BIAS_CBRT`, removed by c645a39. They were `pub` in
-    `consts` and reachable under `internals`. Ship/restore/0.10.0 options are laid out
-    in `docs/RELEASE_0.9.4.md` §2.3; the maintainer decides.
-  - **Always run semver-checks BOTH ways on this crate.** The gated surface is where
-    the breaks are.
-- CHANGELOG: `[Unreleased]` now holds only `QUEUED BREAKING CHANGES`; everything since
-  0.9.3 lives under `[0.9.4] - unreleased`. Sections for 0.7.0–0.9.1 were never written;
-  GH release notes exist for those tags if backfill is ever wanted.
+- **Latest published = 0.9.3.** The unpublished 0.9.4 changes ship in 0.10.0.
+  See `CHANGELOG.md`, `docs/MIGRATION_0.10.md` and `docs/RELEASE_0.10.md`.
+- Run semver-checks with default features and with explicit features. The
+  removal of `internals` affects the explicit-feature result. The default
+  methods' diffmap behavior change requires API tests because their Rust
+  signatures stay the same.
 
 ## `linear-planes` vs `internals` (2026-08-28)
 
 - **No external consumer enables this crate's `internals` feature.** Verified by
-  read-only grep of `~/work/zen/jxl-encoder`, `~/work/zen/zenmetrics` and
-  `~/work/zen/zenpipe`. The only `features = ["internals"]` anywhere is this repo's own
-  `butteraugli-bench`. The `internals` that zenmetrics-api / zenmetrics-cli /
-  jxl-encoder enable is **butteraugli-gpu's** feature of the same name — a different
-  crate. Don't conflate them; the full inventory is `docs/MIGRATION_0.9.4.md` §1.
-- `linear-planes` (new in 0.9.4, off by default) is the supported replacement for the
+  read-only searches of `jxl-encoder`, `zenmetrics` and `zenpipe`. The in-repo
+  `butteraugli-bench` crate used it. Downstream `internals` declarations enable
+  **butteraugli-gpu's** feature. See `docs/MIGRATION_0.10.md` §1.
+- `linear-planes` (off by default) is the supported replacement for the
   planar linear-light use case: `butteraugli::linear_planes` — `LinearPlanes`
   (typed strided view + stated colour space), `ScorerBuilder`/`Scorer`,
   `Resolution`, `Walk`/`StripMode`, `Scores`. It adds **no arithmetic**; every mode
   forwards to an existing path with identical arguments.
   `tests/linear_planes_parity.rs` pins bit-identity with `assert_eq!` on `f64` — if you
   touch that module, those 15 tests are the contract, and a tolerance is never the fix.
-- `internals` is queued for removal in 0.10 (CHANGELOG `QUEUED BREAKING CHANGES`).
-  Moving `butteraugli-bench` off it is the prerequisite.
+- In 0.10, `butteraugli-bench` uses the doc-hidden `__bench` feature.
 
 ## Gotcha: outer `///` docs on a `pub mod` declaration break the module's intra-doc links
 
@@ -232,6 +215,15 @@ Compared to libjxl/butteraugli.cc:
 **Don't try to "improve" the FIR inner loop** without first measuring callgrind.
 Algorithmic wins (IIR via `iir-blur`, fewer blur calls) are the only paths
 forward for FIR speedup.
+
+2026-12-12 addendum: the negative result above applies to multiple accumulators
+around the *kernel reduction* (which also reassociates floating-point math).
+Interleaving independent x positions is different: each output pixel keeps the
+same ordered FMA chain, so bit-exactness is preserved. Eight independent
+8-wide vectors (eight independent 16-wide vectors in the AVX-512 path) cover
+FMA latency and produced a large wall-clock win on Zen 3. Keep reduction
+reassociation banned; measure any independent-lane interleaving on wall time,
+not just instruction count.
 
 ## IIR Blur Feature (2026-04-17)
 

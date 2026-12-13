@@ -17,8 +17,7 @@ It scores how different two images *look* to a person, where pixel metrics like
 PSNR and MSE do not.
 
 - **Matches libjxl:** scores agree with libjxl's `butteraugli_main` to within FMA rounding noise.
-- **Pure Rust, safe by default:** no C dependencies; the `unsafe-performance`
-  feature is opt-in, and `forbid-unsafe` overrides it anywhere in the build.
+- **Pure Rust, 100% safe:** no C dependencies and no unsafe code in the library.
 - **Fast everywhere:** runtime SIMD dispatch (AVX-512 / AVX2 / SSE4.2 / NEON / WASM)
   via [`archmage`](https://crates.io/crates/archmage).
 
@@ -26,7 +25,7 @@ PSNR and MSE do not.
 
 ```toml
 [dependencies]
-butteraugli = "0.9.4"
+butteraugli = "0.10"
 ```
 
 ```rust
@@ -121,8 +120,9 @@ directly, with no interleave step.
 `1.0` are accepted and map proportionally above `intensity_target`. For HDR,
 scale your linear data so `1.0` is the mastering/display peak and set
 `.with_intensity_target(peak_nits)`. The sRGB u8 path decodes with the sRGB EOTF
-to linear before the same scaling. Negative values are clamped to `0.0` inside
-the opsin stage; NaN/Inf inputs are rejected with
+to linear before the same scaling. Post-matrix opsin absorbances are clamped to
+libjxl's positive minimum biases (raw negative RGB inputs are not individually
+clamped to `0.0`); NaN/Inf inputs are rejected with
 `ButteraugliError::NonFiniteResult`.
 
 ### From a flat `Vec<u8>` of RGB bytes
@@ -294,12 +294,11 @@ the halo overlap via `ButteraugliStripConfig::with_halo_rows`
 
 ### Cooperative cancellation
 
-Every slow entry point has a `*_with_stop` twin that takes a trailing `stop:
-&dyn enough::Stop` token. The token is polled at the outermost per-scale boundary
-(one-shot) and once per strip at the top of the strip loop — never inside the
-per-pixel opsin / blur / Malta / masking kernels — so a cancellation is honored
-at scale / strip granularity with zero hot-loop overhead. When the token fires,
-the call returns `Err(ButteraugliError::Cancelled(reason))`.
+The comparison methods below take a trailing `&dyn enough::Stop` token.
+They check it before expensive input preparation, between pipeline stages, at
+strip boundaries, and at row intervals inside image-processing kernels. Passing
+`enough::Unstoppable` skips the kernel polling. A stop returns
+`Err(ButteraugliError::Cancelled(reason))`.
 
 | Non-cancellable | Cancellable twin |
 |-----------------|------------------|
@@ -309,6 +308,7 @@ the call returns `Err(ButteraugliError::Cancelled(reason))`.
 | `butteraugli_linear_strip` | `butteraugli_linear_strip_with_stop` |
 | `ButteraugliReference::compare` | `compare_with_stop` |
 | `ButteraugliReference::compare_linear` | `compare_linear_with_stop` |
+| `ButteraugliReference::compare_linear_planar` | `compare_linear_planar_with_stop` |
 | `ButteraugliReference::compare_srgb` | `compare_srgb_with_stop` |
 | `ButteraugliReference::compare_linear_imgref` | `compare_linear_imgref_with_stop` |
 | `ButteraugliReference::compare_strip` | `compare_strip_with_stop` |
@@ -332,7 +332,7 @@ comparison to bail:
 
 ```toml
 [dependencies]
-butteraugli = "0.9.4"
+butteraugli = "0.10"
 enough = "0.4"            # only if you name the Stop trait directly
 almost-enough = "0.4"     # the Stopper / SyncStopper cancellation tokens
 ```
@@ -415,7 +415,7 @@ select `ButteraugliParams::new().with_numerics(Numerics::LibjxlExact)`
 (or `linear_planes::ScorerBuilder::with_numerics`). Exact uses the pinned
 AVX2 oracle's arithmetic on every SIMD tier and always uses FIR, including
 with `iir-blur`. It costs more CPU time; last bits can still differ from C++.
-See [parity and performance](benchmarks/libjxl-exact.md).
+See [parity and performance](https://github.com/imazen/butteraugli/blob/main/benchmarks/libjxl-exact.md).
 
 ## Progress and cancellation
 
@@ -459,11 +459,6 @@ functions, and read it by field/method.
 - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it).
 - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution; faster on
   non-AVX-512 hardware but not score-parity with libjxl — off by default.
-- **`unsafe-performance`**: unchecked indexing in hot loops and no zero-fill
-  of fresh scratch (about 5% faster single-threaded, 7% multi-threaded on a
-  2048×2048 one-shot; each function pre-validates the full access range).
-- **`forbid-unsafe`**: build with `#![forbid(unsafe_code)]` even when
-  `unsafe-performance` is enabled elsewhere in the dependency graph.
 - **`linear-planes`**: the [`linear_planes`](https://docs.rs/butteraugli/latest/butteraugli/linear_planes/)
   module — a documented, supported API for callers that already hold planar
   linear-light `f32` planes. See [Planar linear-light input](#planar-linear-light-input).
@@ -477,11 +472,6 @@ functions, and read it by field/method.
   `jxl_xyb::JxlXyb` and `ButteraugliReference::{new_jxl_xyb, compare_jxl_xyb}`.
   Uses the default JXL opsin matrix and explicit source intensity; supports
   `Numerics::Fast`.
-- **`internals`**: expose the internal `blur` / `consts` / `image` / `malta` /
-  `mask` / `opsin` / `psycho` modules for testing and benchmarking. **Unstable**
-  — no compatibility promise, contents change with any internal refactor. If you
-  are reaching for it to score planar linear-light data, use `linear-planes`
-  instead.
 
 ## Planar linear-light input
 
@@ -491,7 +481,7 @@ distorted images against one reference — enable `linear-planes` and use
 `butteraugli::linear_planes` rather than interleaving into `ImgRef<RGB<f32>>`.
 
 ```toml
-butteraugli = { version = "0.9.4", features = ["linear-planes"] }
+butteraugli = { version = "0.10", features = ["linear-planes"] }
 ```
 
 ```rust
@@ -538,7 +528,7 @@ same build is fast everywhere:
 | ARM64 | NEON (Apple Silicon, Cortex-A75+) |
 | WASM SIMD128 | Browser / WASI runtimes with SIMD |
 
-No C dependencies. Safe Rust by default (`unsafe-performance` is opt-in).
+No C dependencies. The library itself is 100% safe Rust in every feature combination.
 
 
 > **ICC profiles:** this crate assumes sRGB input. libjxl's `butteraugli_main`

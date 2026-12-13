@@ -11,11 +11,15 @@ fn srgb_to_linear(v: u8) -> f32 {
 }
 
 fn main() {
-    let width: usize = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let width: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let height: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(width);
+    let iterations: usize = args
+        .get(3)
         .and_then(|s| s.parse().ok())
-        .unwrap_or(512);
-    let height = width;
+        .unwrap_or(10)
+        .max(1);
+    let one_shot_only = args.get(4).is_some_and(|mode| mode == "one-shot");
 
     // Create gradient images with small differences
     let pixels1: Vec<RGB8> = (0..width * height)
@@ -44,7 +48,6 @@ fn main() {
     let _ = butteraugli(img1.as_ref(), img2.as_ref(), &params);
 
     // Benchmark one-shot butteraugli
-    let iterations = 10;
     let start = Instant::now();
     for _ in 0..iterations {
         let _ = butteraugli(img1.as_ref(), img2.as_ref(), &params);
@@ -58,6 +61,10 @@ fn main() {
         elapsed.as_secs_f64() * 1000.0 / iterations as f64,
         iterations,
     );
+
+    if one_shot_only {
+        return;
+    }
 
     // Benchmark ButteraugliReference path (jxl-encoder style)
     // Convert to planar linear RGB

@@ -88,16 +88,20 @@ jobs:
       - name: Run opt-in exact numerics and SIMD tier parity
         run: cargo test -p butteraugli --features linear-planes --test exact_numerics
 
+      - name: Run exact numerics and SIMD tier parity without default features (x86-64)
+        if: runner.arch == 'X64'
+        run: cargo test -p butteraugli --no-default-features --test exact_numerics
+
       - name: Run strip parity tests
         run: cargo test -p butteraugli --test strip_parity
 
   # ==========================================================================
   # Non-default cargo features. The `test` matrix above only ever exercises
-  # the default set, so gated code (`linear-planes`, `internals`,
-  # `unsafe-performance`, `iir-blur`) rotted repeatedly — see the 0.9.3
-  # iir-blur incident in CLAUDE.md. This job builds, tests and lints each
-  # gated combination so a broken feature fails here instead of at a
-  # consumer's build.
+  # the default set, so gated code (`linear-planes`, `iir-blur`) rotted
+  # repeatedly — see the 0.9.3 iir-blur incident in
+  # CLAUDE.md.
+  # This job builds, tests and lints each gated combination so a broken
+  # feature fails here instead of at a consumer's build.
   # ==========================================================================
   features:
     name: Features (${{ matrix.features }})
@@ -107,15 +111,13 @@ jobs:
       matrix:
         features:
           - linear-planes
-          - internals
-          - unsafe-performance
           - iir-blur
+          # Crate-internal kernel re-exports used by butteraugli-bench.
+          - __bench
           # iir-blur x linear-planes had no coverage until 2026-08-28, and it is
           # the combination where the strip walker stops being interior-exact
           # (the halo argument needs FIR finite support). See strip.rs Parity.
           - linear-planes,iir-blur
-          - linear-planes,internals,unsafe-performance
-          - unsafe-performance,forbid-unsafe
           # Opt-in ingress added with the zenpsy-api 0.1 / zenpixels 0.6 port.
           - zenpsy
           - jxl-xyb
@@ -265,7 +267,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Generate coverage report
-        run: cargo llvm-cov -p butteraugli --lib --lcov --output-path lcov.info
+        run: cargo llvm-cov -p butteraugli --lib --test exact_numerics --test diffmap_contract --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
