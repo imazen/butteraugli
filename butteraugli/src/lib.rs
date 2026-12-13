@@ -15,45 +15,43 @@
 //! - Score 1.0-2.0: Subtle differences may be noticeable
 //! - Score > 2.0: Visible difference between images
 //!
-//! ## Example
+//! ## Quick start
 //!
-//! With the default-on `imgref` feature:
+//! One-shot compare of two sRGB images (default `imgref` feature):
 //!
 //! ```rust
 //! # #[cfg(feature = "imgref")]
-//! # {
+//! # fn main() -> Result<(), butteraugli::ButteraugliError> {
 //! use butteraugli::{butteraugli, ButteraugliParams, Img, RGB8};
 //!
-//! // Create two 8x8 RGB images. Images smaller than 8x8 (down to 1x1)
-//! // are reflect(mirror)-padded up to the 8x8 floor and scored too.
-//! let width = 8;
-//! let height = 8;
-//! let pixels: Vec<RGB8> = (0..width * height)
-//!     .map(|i| RGB8::new((i % 256) as u8, ((i * 2) % 256) as u8, ((i * 3) % 256) as u8))
-//!     .collect();
-//!
-//! let img1 = Img::new(pixels.clone(), width, height);
-//! let img2 = Img::new(pixels, width, height); // Identical images
-//!
-//! let params = ButteraugliParams::default();
-//! let result = butteraugli(img1.as_ref(), img2.as_ref(), &params).unwrap();
-//!
-//! // Identical images should have score ~0
-//! assert!(result.score < 0.01);
+//! let (w, h) = (8, 8);
+//! let reference = Img::new(vec![RGB8::new(128, 128, 128); w * h], w, h);
+//! let distorted = Img::new(vec![RGB8::new(128, 128, 128); w * h], w, h);
+//! let res = butteraugli(reference.as_ref(), distorted.as_ref(), &ButteraugliParams::default())?;
+//! assert!(res.score < 0.01);
+//! # let _ = res.pnorm_3;
+//! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "imgref"))]
+//! # fn main() {}
 //! ```
 //!
-//! Without `imgref` (`default-features = false`), use the slice+stride
-//! [`ButteraugliReference`] API directly:
+//! Reusable reference for many candidates (also works with `default-features = false`):
 //!
 //! ```rust
+//! # fn main() -> Result<(), butteraugli::ButteraugliError> {
 //! use butteraugli::{ButteraugliParams, ButteraugliReference};
 //!
-//! let (width, height) = (8, 8);
-//! let rgb: Vec<u8> = (0..width * height * 3).map(|i| (i % 256) as u8).collect();
-//! let reference = ButteraugliReference::new(&rgb, width, height, ButteraugliParams::default()).unwrap();
-//! let result = reference.compare(&rgb).unwrap();
-//! assert!(result.score < 0.01);
+//! let (w, h) = (8, 8);
+//! let ref_rgb = vec![128u8; w * h * 3];
+//! let reference = ButteraugliReference::new(&ref_rgb, w, h, ButteraugliParams::default())?;
+//! for candidate in [&ref_rgb] {
+//!     let res = reference.compare(candidate)?;
+//!     assert!(res.score < 0.01);
+//! #   let _ = res.pnorm_3;
+//! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Input scaling and `intensity_target`
