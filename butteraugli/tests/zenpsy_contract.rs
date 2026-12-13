@@ -310,13 +310,28 @@ fn shared_metric_prepared_and_region_contracts() {
             &metric, &p,
         ));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_region_resource_plan(&metric, &p));
-        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_erased_resource_plan(metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_erased_resource_plan(
+            &zenpsy_api::Erased::new(metric),
+            &p,
+        ));
     }
 }
 
 #[test]
 fn butteraugli_resource_plan_honors_single_res_numerics_layout_and_maps() {
-    let planar = FrameSpec::planar_linear_rgb_f32(256, 192);
+    use zenpsy_api::OutputDelivery;
+    use zenpsy_api::zenpixels::{ColorSpace, PlaneFormat, PlaneRole, SampleType};
+
+    let planar = FrameSpec::planar(
+        256,
+        192,
+        &[
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        ],
+    )
+    .with_color(ColorSpace::LINEAR_SRGB);
     let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
 
     let multi = ButteraugliMetric::default();
@@ -357,7 +372,7 @@ fn butteraugli_resource_plan_honors_single_res_numerics_layout_and_maps() {
         &multi,
         &ResourceQuery::new(planar)
             .with_map(ButteraugliMetric::MAP_KEY)
-            .with_lending(),
+            .with_delivery(OutputDelivery::Lending),
     )
     .unwrap();
     assert_eq!(

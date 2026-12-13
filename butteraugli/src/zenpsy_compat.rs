@@ -3,13 +3,12 @@
 //! Diagnostic maps are borrowed from native scratch, and owned only on request.
 use crate::image::PlaneView;
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliReference, ButteraugliScratch};
-use zenpsy_api::zenpixels::{ColorSpace, Orientation, PixelRect, SampleLayout};
+use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    BoundScope, Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec,
-    FrameSpec, FrameView, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
-    MetricId, MetricResult, OperationKind, OutputDelivery, PrepareReference, PrepareRegion,
-    ReferenceMemory, ResourcePlan, ResourceQuery, Score, ScoreSpec, StorageKind,
-    ThreadingInformation, WarmReference, helpers, whereat,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapView, MemoryAmount,
+    MemoryFootprint, MemoryFormula, Metric, MetricCostProfile, MetricError, MetricId, MetricResult,
+    OperationKind, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery,
+    ScaleLayout, Score, ScoreSpec, WarmReference, helpers, whereat,
 };
 
 static MAX: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower).with_perfect(0.0);
@@ -289,126 +288,146 @@ fn own(
     })?;
     output.ok_or_else(|| error(ErrorKind::Internal))
 }
-const BOUND_SLACK_BYTES: u64 = 64 * 1024;
+// Calibrated externally via `zenpsy_testkit::calibration::calibrate_prepared_metric`.
+const DUAL_FAST_PROFILE: MetricCostProfile =
+    MetricCostProfile::new(ScaleLayout::new(2, 15, 0, 16), (8, 8))
+        .with_threading(if cfg!(feature = "rayon") { 6 } else { 1 }, true)
+        .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
+            212_992, 385_024,
+        )))
+        .with_host_formulas(
+            MemoryFormula::ZERO
+                .with_fixed(866)
+                .with_linear(36, 0)
+                .with_all_scales_q8(13_567)
+                .with_bound(17, 65_536),
+            MemoryFormula::ZERO
+                .with_fixed(1_313)
+                .with_linear(17, 0)
+                .with_all_scales_q8(12_427)
+                .with_bound(16, 65_536),
+            MemoryFormula::ZERO
+                .with_linear(0, 151)
+                .with_all_scales_q8(17_387)
+                .with_worker_scaling(0, 0, 0, 1_264)
+                .with_bound(22, 65_536),
+        )
+        .with_layout_deltas(
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+        )
+        .with_map_deltas(MemoryFormula::ZERO, MemoryFormula::ZERO, 1024)
+        .with_wall_ns_per_px(31, 43);
 
-fn validate_plan_spec(spec: &FrameSpec) -> MetricResult<(usize, usize, u64)> {
-    let (w, h) = spec.size();
-    if w == 0 || h == 0 {
-        return Err(error(ErrorKind::InvalidInput));
-    }
-    if spec.orientation() != Orientation::Identity || spec.hdr().is_some() {
-        return Err(error(ErrorKind::UnsupportedInput));
-    }
-    if w < 8 || h < 8 {
-        return Err(error(ErrorKind::TooSmall));
-    }
-    let pixels = spec.pixels().ok_or_else(|| error(ErrorKind::Resource))?;
-    let supported = match spec.layout() {
-        FrameLayoutSpec::Packed(fmt) => {
-            (fmt.layout() == SampleLayout::RGB8 && *fmt.color() == ColorSpace::SRGB)
-                || (fmt.layout() == SampleLayout::RGBF32 && *fmt.color() == ColorSpace::LINEAR_SRGB)
-        }
-        FrameLayoutSpec::Planar(_) => spec.is_linear_srgb_f32_planar(),
-        _ => false,
-    };
-    if !supported {
-        return Err(error(ErrorKind::UnsupportedInput));
-    }
-    let wu = usize::try_from(w).map_err(|_| error(ErrorKind::Resource))?;
-    let hu = usize::try_from(h).map_err(|_| error(ErrorKind::Resource))?;
-    Ok((wu, hu, pixels))
-}
+const DUAL_EXACT_PROFILE: MetricCostProfile =
+    MetricCostProfile::new(ScaleLayout::new(2, 15, 0, 16), (8, 8))
+        .with_threading(if cfg!(feature = "rayon") { 6 } else { 1 }, true)
+        .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
+            212_992, 385_024,
+        )))
+        .with_host_formulas(
+            MemoryFormula::ZERO
+                .with_fixed(965)
+                .with_linear(10, 0)
+                .with_all_scales_q8(14_043)
+                .with_bound(16, 65_536),
+            MemoryFormula::ZERO
+                .with_fixed(1_313)
+                .with_linear(17, 0)
+                .with_all_scales_q8(12_427)
+                .with_bound(16, 65_536),
+            MemoryFormula::ZERO
+                .with_linear(0, 90)
+                .with_scales_q8([18_076, 16_399, 0, 0])
+                .with_worker_scaling(0, 15, 0, 1_070)
+                .with_bound(16, 65_536),
+        )
+        .with_layout_deltas(
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+        )
+        .with_map_deltas(
+            MemoryFormula::ZERO
+                .with_all_scales_q8(610)
+                .with_bound(13, 32_768),
+            MemoryFormula::ZERO,
+            1024,
+        )
+        .with_wall_ns_per_px(60, 82);
 
-fn validate_plan_maps(query: &ResourceQuery<'_>) -> MetricResult<bool> {
-    match query.map_request() {
-        MapRequest::None => Ok(false),
-        MapRequest::Native | MapRequest::Named(ButteraugliMetric::MAP_KEY) => Ok(true),
-        MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
-        MapRequest::Named(_) => Err(error(ErrorKind::NoMap)),
-        _ => Err(error(ErrorKind::UnsupportedRequest)),
+const SINGLE_FAST_PROFILE: MetricCostProfile =
+    MetricCostProfile::new(ScaleLayout::new(1, 0, 0, 16), (8, 8))
+        .with_threading(if cfg!(feature = "rayon") { 6 } else { 1 }, true)
+        .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
+            212_992, 385_024,
+        )))
+        .with_host_formulas(
+            MemoryFormula::ZERO
+                .with_fixed(1_412)
+                .with_linear(6, 0)
+                .with_scale0_q8(13_452)
+                .with_bound(18, 65_536),
+            MemoryFormula::ZERO
+                .with_fixed(1_427)
+                .with_linear(6, 0)
+                .with_scale0_q8(12_417)
+                .with_bound(18, 65_536),
+            MemoryFormula::ZERO
+                .with_linear(13, 149)
+                .with_scale0_q8(16_939)
+                .with_worker_scaling(0, 0, 0, 1_255)
+                .with_bound(19, 65_536),
+        )
+        .with_layout_deltas(
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+        )
+        .with_map_deltas(MemoryFormula::ZERO, MemoryFormula::ZERO, 1024)
+        .with_wall_ns_per_px(22, 31);
+
+const SINGLE_EXACT_PROFILE: MetricCostProfile =
+    MetricCostProfile::new(ScaleLayout::new(1, 0, 0, 16), (8, 8))
+        .with_threading(if cfg!(feature = "rayon") { 6 } else { 1 }, true)
+        .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
+            212_992, 385_024,
+        )))
+        .with_host_formulas(
+            MemoryFormula::ZERO
+                .with_fixed(1_412)
+                .with_linear(6, 0)
+                .with_scale0_q8(13_452)
+                .with_bound(18, 65_536),
+            MemoryFormula::ZERO
+                .with_fixed(1_427)
+                .with_linear(6, 0)
+                .with_scale0_q8(12_417)
+                .with_bound(18, 65_536),
+            MemoryFormula::ZERO
+                .with_fixed(220)
+                .with_linear(8, 82)
+                .with_scale0_q8(17_640)
+                .with_worker_scaling(0, 33, 0, 1_070)
+                .with_bound(17, 65_536),
+        )
+        .with_layout_deltas(
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
+        )
+        .with_map_deltas(MemoryFormula::ZERO, MemoryFormula::ZERO, 1024)
+        .with_wall_ns_per_px(47, 64);
+
+fn cost_profile(params: &ButteraugliParams) -> &'static MetricCostProfile {
+    let exact = params.numerics() == crate::Numerics::LibjxlExact;
+    match (params.single_resolution(), exact) {
+        (false, false) => &DUAL_FAST_PROFILE,
+        (false, true) => &DUAL_EXACT_PROFILE,
+        (true, false) => &SINGLE_FAST_PROFILE,
+        (true, true) => &SINGLE_EXACT_PROFILE,
     }
-}
-
-fn unpack_bytes(spec: &FrameSpec, pixels: u64) -> u64 {
-    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
-        return 0;
-    }
-    // extract_rgb allocates packed RGB + planar [Vec<f32>; 3].
-    let extracted = match spec.layout() {
-        FrameLayoutSpec::Packed(fmt) if fmt.layout() == SampleLayout::RGB8 => {
-            pixels.saturating_mul(3)
-        }
-        _ => pixels.saturating_mul(12),
-    };
-    extracted.saturating_add(pixels.saturating_mul(12))
-}
-
-fn threading_for_query(query: &ResourceQuery<'_>) -> ThreadingInformation {
-    if cfg!(feature = "rayon") {
-        let knee = query
-            .max_threads()
-            .map_or(6usize, |cap| cap.get().min(6))
-            .max(1) as u32;
-        if knee <= 1 {
-            ThreadingInformation::SERIAL
-        } else {
-            ThreadingInformation::parallel(knee)
-        }
-    } else {
-        ThreadingInformation::SERIAL
-    }
-}
-
-fn compute_plan_parts(
-    w: usize,
-    h: usize,
-    params: &ButteraugliParams,
-    want_map: bool,
-) -> MetricResult<(u64, u64, u64)> {
-    // Validate native padded geometry via estimated_planar_peak_bytes.
-    let planar_peak = ButteraugliReference::estimated_planar_peak_bytes(w, h, params)
-        .ok_or_else(|| error(ErrorKind::Resource))? as u64;
-    let payload = ButteraugliReference::estimated_reference_bytes(w, h, params) as u64;
-    let scales = 1 + usize::from(
-        !params.single_resolution()
-            && w >= crate::diff::MIN_SIZE_FOR_SUBSAMPLE
-            && h >= crate::diff::MIN_SIZE_FOR_SUBSAMPLE,
-    );
-    let overhead = (scales * 12 * (size_of::<Vec<f32>>() + 2 * size_of::<usize>())
-        + crate::image::MAX_CONFIGURED_POOL_BUFFERS * size_of::<Vec<f32>>()
-        + size_of::<PreparedButteraugli>()) as u64;
-    let retained = payload
-        .checked_add(overhead)
-        .ok_or_else(|| error(ErrorKind::Resource))?;
-    let map_plane = if want_map {
-        crate::image::padded_plane_bytes(w, h).ok_or_else(|| error(ErrorKind::Resource))? as u64
-    } else {
-        0
-    };
-    let eval_scratch = planar_peak
-        .saturating_sub(payload)
-        .saturating_add(map_plane);
-    Ok((retained, planar_peak.max(retained), eval_scratch))
-}
-
-fn bounded_with_slack(estimate: u64, bound_base: u64) -> MemoryAmount {
-    let bound = bound_base
-        .max(estimate)
-        .saturating_add(bound_base / 16)
-        .saturating_add(BOUND_SLACK_BYTES);
-    MemoryAmount::bounded(estimate, bound)
-}
-
-fn owned_output_bytes(pixels: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
-    if want_map && delivery == OutputDelivery::Owned {
-        pixels.saturating_mul(4)
-    } else {
-        0
-    }
-}
-
-fn query_concurrency(query: &ResourceQuery<'_>) -> u32 {
-    query.concurrency().get().min(u32::MAX as usize) as u32
 }
 
 impl Metric for ButteraugliMetric {
@@ -433,45 +452,13 @@ impl Metric for ButteraugliMetric {
         Some(Self::MAP_KEY)
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let (w, h, pixels) = validate_plan_spec(query.reference())?;
-        let cand = query.effective_candidate();
-        let (cw, ch, _) = validate_plan_spec(cand)?;
-        if (cw, ch) != (w, h) {
-            return Err(error(ErrorKind::DimensionMismatch));
-        }
-        if query.max_pixels().is_some_and(|cap| pixels > cap) {
-            return Err(error(ErrorKind::Resource));
-        }
-        let want_map = validate_plan_maps(query)?;
-        let (retained, planar_peak, eval_scratch_base) =
-            compute_plan_parts(w, h, &self.params, want_map)?;
-        let ref_unpack = unpack_bytes(query.reference(), pixels);
-        let cand_unpack = unpack_bytes(cand, pixels);
-        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
-        // Conservative upper bound uses audited planar_peak + unpack + optional map plane.
-        let peak_bound = planar_peak
-            .saturating_add(ref_unpack.max(cand_unpack))
-            .saturating_add(if want_map {
-                pixels.saturating_mul(4)
-            } else {
-                0
-            });
-        // Typical estimate reflects pooled sequential buffer reuse (~50% of audited worst-case).
-        let typical_scratch = retained
-            .saturating_add(eval_scratch_base / 2)
-            .saturating_add(ref_unpack.max(cand_unpack));
-        let wall = pixels.div_ceil(18_000).max(1);
-        Ok(ResourcePlan::cpu(OperationKind::Evaluate)
-            .with_bound_scope(BoundScope::MetricOwned)
-            .with_eval_scratch(MemoryFootprint::host_only(bounded_with_slack(
-                typical_scratch,
-                peak_bound,
-            )))
-            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-            .with_wall_ms(wall)
-            .with_cpu_ms(wall)
-            .with_threading(threading_for_query(query))
-            .with_concurrency(query_concurrency(query)))
+        cost_profile(&self.params).plan_standard_rgb(
+            OperationKind::Evaluate,
+            query,
+            &[Self::MAP_KEY],
+            None,
+            "butteraugli",
+        )
     }
     fn evaluate(
         &mut self,
@@ -524,29 +511,13 @@ impl PrepareReference for ButteraugliMetric {
         ))
     }
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let (w, h, pixels) = validate_plan_spec(query.reference())?;
-        if query.max_pixels().is_some_and(|cap| pixels > cap) {
-            return Err(error(ErrorKind::Resource));
-        }
-        let _ = validate_plan_maps(query)?;
-        let (retained, planar_peak, _) = compute_plan_parts(w, h, &self.params, false)?;
-        let ref_unpack = unpack_bytes(query.reference(), pixels);
-        let prep_bound = planar_peak.saturating_add(ref_unpack);
-        let prep_est = retained
-            .saturating_add(planar_peak.saturating_sub(retained) / 16)
-            .saturating_add(ref_unpack);
-        let wall = pixels.div_ceil(40_000).max(1);
-        Ok(ResourcePlan::cpu(OperationKind::PrepareReference)
-            .with_bound_scope(BoundScope::MetricOwned)
-            .with_prepare_peak(MemoryFootprint::host_only(bounded_with_slack(
-                prep_est, prep_bound,
-            )))
-            .with_retained(MemoryFootprint::host_only(bounded_with_slack(
-                retained, retained,
-            )))
-            .with_wall_ms(wall)
-            .with_cpu_ms(wall)
-            .with_threading(threading_for_query(query)))
+        cost_profile(&self.params).plan_standard_rgb(
+            OperationKind::PrepareReference,
+            query,
+            &[Self::MAP_KEY],
+            None,
+            "butteraugli",
+        )
     }
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         let input = input(r, o, &self.params)?;
@@ -571,34 +542,16 @@ impl WarmReference for PreparedButteraugli {
         self.reference.shrink_to_fit();
     }
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let cand = query.effective_candidate();
-        let (cw, ch, pixels) = validate_plan_spec(cand)?;
-        let (w, h) = (self.reference.width(), self.reference.height());
-        if (cw, ch) != (w, h) {
-            return Err(error(ErrorKind::DimensionMismatch));
-        }
-        if query.max_pixels().is_some_and(|cap| pixels > cap) {
-            return Err(error(ErrorKind::Resource));
-        }
-        let want_map = validate_plan_maps(query)?;
-        let (_, _, eval_scratch_base) =
-            compute_plan_parts(w, h, self.reference.params(), want_map)?;
-        let cand_unpack = unpack_bytes(cand, pixels);
-        let scratch_bound = eval_scratch_base.saturating_add(cand_unpack);
-        let scratch_est = (eval_scratch_base / 2).saturating_add(cand_unpack);
-        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
-        let wall = pixels.div_ceil(30_000).max(1);
-        Ok(ResourcePlan::cpu(OperationKind::WarmEvaluate)
-            .with_bound_scope(BoundScope::MetricOwned)
-            .with_eval_scratch(MemoryFootprint::host_only(bounded_with_slack(
-                scratch_est,
-                scratch_bound,
-            )))
-            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-            .with_wall_ms(wall)
-            .with_cpu_ms(wall)
-            .with_threading(threading_for_query(query))
-            .with_concurrency(query_concurrency(query)))
+        cost_profile(self.reference.params()).plan_standard_rgb(
+            OperationKind::WarmEvaluate,
+            query,
+            &[ButteraugliMetric::MAP_KEY],
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+            "butteraugli",
+        )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         own(|f| self.with_evaluation(c, o, f))
@@ -637,25 +590,17 @@ impl PrepareRegion for PreparedButteraugli {
         Some(ReferenceMemory::new(0, None))
     }
     fn plan_region(&self, r: PixelRect, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let _ = validate_plan_maps(query)?;
-        if query
-            .max_pixels()
-            .is_some_and(|n| u64::from(r.width) * u64::from(r.height) > n)
-        {
-            return Err(error(ErrorKind::Resource));
-        }
-        if r.width < 8 || r.height < 8 {
-            return Err(error(ErrorKind::TooSmall));
-        }
         let (pw, ph) = (
             self.reference.width() as u32,
             self.reference.height() as u32,
         );
-        if r.x.checked_add(r.width).is_none_or(|end| end > pw)
-            || r.y.checked_add(r.height).is_none_or(|end| end > ph)
-        {
-            return Err(error(ErrorKind::DimensionMismatch));
-        }
+        let plan = cost_profile(self.reference.params()).plan_standard_rgb(
+            OperationKind::PrepareRegion { region: r },
+            query,
+            &[ButteraugliMetric::MAP_KEY],
+            Some((pw, ph)),
+            "butteraugli",
+        )?;
         let rect = (
             r.x as usize,
             r.y as usize,
@@ -667,14 +612,7 @@ impl PrepareRegion for PreparedButteraugli {
                 MetricError::from_detail(ErrorKind::InvalidInput, e).with_metric("butteraugli"),
             )
         })?;
-        // Borrows parent precomputed planes zero-copy: zero prepare peak and zero retained state.
-        Ok(
-            ResourcePlan::cpu(OperationKind::PrepareRegion { region: r })
-                .with_bound_scope(BoundScope::MetricOwned)
-                .with_prepare_peak(MemoryFootprint::zero())
-                .with_retained(MemoryFootprint::zero())
-                .with_threading(ThreadingInformation::SERIAL),
-        )
+        Ok(plan)
     }
     fn warm_region<'a>(&'a self, r: PixelRect, o: EvalOpts<'_>) -> MetricResult<Self::Region<'a>> {
         controls(o)?;
@@ -713,35 +651,14 @@ impl WarmReference for ButteraugliRegion<'_> {
         self.scratch.clear();
     }
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let cand = query.effective_candidate();
-        let (cw, ch, pixels) = validate_plan_spec(cand)?;
         let (rx, ry, w, h) = self.rect;
-        if (cw, ch) != (w, h) {
-            return Err(error(ErrorKind::DimensionMismatch));
-        }
-        if query.max_pixels().is_some_and(|cap| pixels > cap) {
-            return Err(error(ErrorKind::Resource));
-        }
-        let want_map = validate_plan_maps(query)?;
-        let (_, _, eval_scratch_base) = compute_plan_parts(w, h, self.parent.params(), want_map)?;
-        let cand_unpack = unpack_bytes(cand, pixels);
-        let scratch_bound = eval_scratch_base.saturating_add(cand_unpack);
-        let scratch_est = (eval_scratch_base / 2).saturating_add(cand_unpack);
-        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
         let region = PixelRect::new(rx as u32, ry as u32, w as u32, h as u32);
-        let wall = pixels.div_ceil(30_000).max(1);
-        Ok(
-            ResourcePlan::cpu(OperationKind::WarmRegionEvaluate { region })
-                .with_bound_scope(BoundScope::MetricOwned)
-                .with_eval_scratch(MemoryFootprint::host_only(bounded_with_slack(
-                    scratch_est,
-                    scratch_bound,
-                )))
-                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-                .with_wall_ms(wall)
-                .with_cpu_ms(wall)
-                .with_threading(threading_for_query(query))
-                .with_concurrency(query_concurrency(query)),
+        cost_profile(self.parent.params()).plan_standard_rgb(
+            OperationKind::WarmRegionEvaluate { region },
+            query,
+            &[ButteraugliMetric::MAP_KEY],
+            Some((w as u32, h as u32)),
+            "butteraugli",
         )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {

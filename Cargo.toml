@@ -30,6 +30,6 @@ rayon = "1.12.0"
 [patch.crates-io]
 # Staging patch for the companion ZenPsyAPI resource-planning PR in imazen/zenpixels;
 # remove once zenpsy-api / zenpsy-testkit with resource planning are published.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "6c503f164a9b2686afd75a3de34bacb75d8e9275" }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "6c503f164a9b2686afd75a3de34bacb75d8e9275" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "6c503f164a9b2686afd75a3de34bacb75d8e9275" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
