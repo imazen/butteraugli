@@ -296,8 +296,8 @@ impl ButteraugliReference {
         // linear bytes on demand using the same LUT path it already
         // applies to the distorted side.
         let src = Some(ReferenceSource::Srgb(rgb.to_vec()));
-        // Skip re-validation in new_linear — params already validated above.
-        Self::new_linear_validated(&linear, width, height, params, src)
+        // Skip re-validation and finiteness scan — LUT output is always finite.
+        Self::new_linear_trusted_stop(&linear, width, height, params, src, &enough::Unstoppable)
     }
 
     /// Precompute reference data from a linear RGB f32 image.
@@ -322,31 +322,30 @@ impl ButteraugliReference {
         params: ButteraugliParams,
     ) -> Result<Self, ButteraugliError> {
         params.validate()?;
+        let expected_size = width
+            .checked_mul(height)
+            .and_then(|wh| wh.checked_mul(3))
+            .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
+        if width < MIN_SIZE_FOR_MULTIRESOLUTION || height < MIN_SIZE_FOR_MULTIRESOLUTION {
+            return Err(ButteraugliError::InvalidDimensions { width, height });
+        }
+        if rgb.len() != expected_size {
+            return Err(ButteraugliError::InvalidBufferSize {
+                expected: expected_size,
+                actual: rgb.len(),
+            });
+        }
+        check_finite_f32(rgb, "linear rgb")?;
         // Linear-RGB callers don't have a cheaper representation to
         // stash (f32 is already the smallest non-lossy form). Retain a
-        // clone for the strip walker.
+        // clone for the strip walker only after validation succeeds.
         let src = Some(ReferenceSource::Linear(rgb.to_vec()));
-        Self::new_linear_validated(rgb, width, height, params, src)
+        Self::new_linear_trusted_stop(rgb, width, height, params, src, &enough::Unstoppable)
     }
 
-    /// Internal constructor that skips param validation (caller must have
-    /// already called `params.validate()`).
-    ///
-    /// The `source` argument carries the retained strip-walker source
-    /// (`Srgb`/`Linear`/`None`) — kept distinct from `rgb` so callers
-    /// like `new()` can stash the cheap u8 form while still passing the
-    /// linear f32 view this constructor needs to build the precompute.
-    fn new_linear_validated(
-        rgb: &[f32],
-        width: usize,
-        height: usize,
-        params: ButteraugliParams,
-        source: Option<ReferenceSource>,
-    ) -> Result<Self, ButteraugliError> {
-        Self::new_linear_validated_stop(rgb, width, height, params, source, &enough::Unstoppable)
-    }
-
-    fn new_linear_validated_stop(
+    /// Internal constructor after dimensions, buffer length, params, and
+    /// finiteness have already been validated.
+    fn new_linear_trusted_stop(
         rgb: &[f32],
         width: usize,
         height: usize,
@@ -354,25 +353,6 @@ impl ButteraugliReference {
         source: Option<ReferenceSource>,
         stop: &dyn Stop,
     ) -> Result<Self, ButteraugliError> {
-        stop.check().map_err(ButteraugliError::Cancelled)?;
-
-        let expected_size = width
-            .checked_mul(height)
-            .and_then(|wh| wh.checked_mul(3))
-            .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
-
-        if width < MIN_SIZE_FOR_MULTIRESOLUTION || height < MIN_SIZE_FOR_MULTIRESOLUTION {
-            return Err(ButteraugliError::InvalidDimensions { width, height });
-        }
-
-        if rgb.len() != expected_size {
-            return Err(ButteraugliError::InvalidBufferSize {
-                expected: expected_size,
-                actual: rgb.len(),
-            });
-        }
-
-        check_finite_f32(rgb, "linear rgb")?;
         stop.check().map_err(ButteraugliError::Cancelled)?;
 
         let need_half = !params.single_resolution()
@@ -1497,14 +1477,9 @@ impl ButteraugliReference {
         let scratch_planes = full.checked_add(half)?.checked_mul(3 + 10 + 6 * 2)?;
         // The plane count assumes perfect sequential reuse of scratch.
         // Under rayon concurrency, pipeline phases overlap and concurrent
-        // workers hold distinct planes live at once; heaptrack measurements
-        // at saturated thread counts (benchmarks/ram_audit_2026-12-12) show
-        // the worst-case peak exceeding this nominal count by up to ~10%
-        // (roughly the Malta concurrency term again). Admission control
-        // must never under-estimate, so charge a 1/8 concurrency headroom
-        // on the plane-scratch term. At low thread counts the envelope is
-        // correspondingly conservative: it is calibrated for the saturated
-        // worst case, which is what admission decisions must cover.
+        // workers can hold distinct planes live at once. Add a 1/8 concurrency
+        // margin to the scratch term. The admission estimate is conservative
+        // for the scorer geometries checked in benchmarks/ram_audit_2026-12-12.
         let scratch = scratch_planes
             .checked_add(scratch_planes / 8)?
             .checked_add(cache_bytes)?;
@@ -1556,8 +1531,34 @@ impl ButteraugliReference {
         img: imgref::ImgRef<rgb::RGB8>,
         params: ButteraugliParams,
     ) -> Result<Self, ButteraugliError> {
-        let linear = crate::exact::srgb_imgref(img, params.numerics());
-        Self::new_linear(&linear, img.width(), img.height(), params)
+        params.validate()?;
+        let (width, height) = (img.width(), img.height());
+        let expected_size = width
+            .checked_mul(height)
+            .and_then(|wh| wh.checked_mul(3))
+            .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
+        if width < MIN_SIZE_FOR_MULTIRESOLUTION || height < MIN_SIZE_FOR_MULTIRESOLUTION {
+            return Err(ButteraugliError::InvalidDimensions { width, height });
+        }
+        // Pack tight sRGB bytes (3 B/px) so the retained strip source matches
+        // `new()` instead of keeping a 4x larger linear `Vec<f32>` alive.
+        let mut srgb = Vec::with_capacity(expected_size);
+        for row in img.rows() {
+            for px in row {
+                srgb.push(px.r);
+                srgb.push(px.g);
+                srgb.push(px.b);
+            }
+        }
+        let linear = crate::exact::srgb_bytes(&srgb, params.numerics());
+        Self::new_linear_trusted_stop(
+            &linear,
+            width,
+            height,
+            params,
+            Some(ReferenceSource::Srgb(srgb)),
+            &enough::Unstoppable,
+        )
     }
 
     /// Precompute reference data from an `ImgRef<RGB<f32>>` (linear RGB).
@@ -1570,8 +1571,22 @@ impl ButteraugliReference {
         img: imgref::ImgRef<rgb::RGB<f32>>,
         params: ButteraugliParams,
     ) -> Result<Self, ButteraugliError> {
+        params.validate()?;
+        let (width, height) = (img.width(), img.height());
+        width
+            .checked_mul(height)
+            .and_then(|wh| wh.checked_mul(3))
+            .ok_or(ButteraugliError::DimensionOverflow { width, height })?;
+        if width < MIN_SIZE_FOR_MULTIRESOLUTION || height < MIN_SIZE_FOR_MULTIRESOLUTION {
+            return Err(ButteraugliError::InvalidDimensions { width, height });
+        }
         let rgb = crate::diff::imgref_rgbf32_to_f32_vec(img);
-        Self::new_linear(&rgb, img.width(), img.height(), params)
+        check_finite_f32(&rgb, "linear rgb")?;
+        let mut reference =
+            Self::new_linear_trusted_stop(&rgb, width, height, params, None, &enough::Unstoppable)?;
+        // Move the owned buffer into the strip source instead of cloning it.
+        reference.source = Some(ReferenceSource::Linear(rgb));
+        Ok(reference)
     }
 
     /// Compare a distorted sRGB image (as `ImgRef<RGB8>`) against the reference.
@@ -4542,5 +4557,64 @@ mod region_tests {
             &ButteraugliParams::default(),
         );
         assert_eq!(bytes, usize::MAX);
+    }
+
+    #[test]
+    fn test_from_srgb_matches_new_retained_memory_and_scores() {
+        let (w, h) = (32usize, 24usize);
+        let pixels: Vec<rgb::RGB8> = (0..w * h)
+            .map(|i| rgb::RGB8::new((i * 7) as u8, (i * 13) as u8, (i * 29) as u8))
+            .collect();
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let params = ButteraugliParams::default().with_scratch_cache_bytes(0);
+        let by_new = ButteraugliReference::new(&bytes, w, h, params.clone()).unwrap();
+        let by_from =
+            ButteraugliReference::from_srgb(imgref::Img::new(&pixels[..], w, h), params).unwrap();
+        assert_eq!(by_from.precompute_bytes(), by_new.precompute_bytes());
+        assert_eq!(by_from.memory_bytes(), by_new.memory_bytes());
+        assert_eq!(
+            by_from.memory_bytes() - by_from.precompute_bytes(),
+            w * h * 3
+        );
+
+        let dist: Vec<u8> = bytes.iter().map(|&b| b.wrapping_add(5)).collect();
+        let a = by_new.compare(&dist).unwrap();
+        let b = by_from.compare(&dist).unwrap();
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+        assert_eq!(a.pnorm_3.to_bits(), b.pnorm_3.to_bits());
+    }
+
+    #[test]
+    fn test_from_linear_packs_strided_source_for_strip_comparison() {
+        let (width, height, stride) = (32, 24, 37);
+        let mut strided = vec![rgb::RGB::new(f32::NAN, 0.0, 0.0); stride * height];
+        let mut packed = Vec::new();
+        for (y, row) in strided.chunks_exact_mut(stride).enumerate() {
+            for (x, pixel) in row[..width].iter_mut().enumerate() {
+                let value = (x + 2 * y) as f32 / 128.0;
+                *pixel = rgb::RGB::new(value, value * 0.5, value * 0.25);
+                packed.extend_from_slice(&[pixel.r, pixel.g, pixel.b]);
+            }
+        }
+        let params = ButteraugliParams::default()
+            .with_compute_diffmap(true)
+            .with_scratch_cache_bytes(0);
+        let expected =
+            ButteraugliReference::new_linear(&packed, width, height, params.clone()).unwrap();
+        let actual = ButteraugliReference::from_linear(
+            imgref::ImgRef::new_stride(&strided[..], width, height, stride),
+            params,
+        )
+        .unwrap();
+        assert_eq!(actual.memory_bytes(), expected.memory_bytes());
+        let distorted: Vec<_> = packed.iter().map(|value| value * 0.9).collect();
+        let expected = expected.compare_linear_strip(&distorted, 8).unwrap();
+        let actual = actual.compare_linear_strip(&distorted, 8).unwrap();
+        assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+        assert_eq!(actual.pnorm_3.to_bits(), expected.pnorm_3.to_bits());
+        assert_eq!(
+            actual.diffmap.unwrap().buf(),
+            expected.diffmap.unwrap().buf()
+        );
     }
 }
