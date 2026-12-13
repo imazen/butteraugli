@@ -118,21 +118,6 @@ impl ScaleData {
     fn byte_size(&self) -> usize {
         self.psycho.byte_size() + self.mask.byte_size()
     }
-
-    /// A-priori byte estimate for a level at `width × height`, matching the
-    /// layout `byte_size` measures (`stride = round_up(width, 16)`, 12
-    /// planes). Kept in lockstep with [`Self::byte_size`] by
-    /// `estimated_reference_bytes_matches_precompute`.
-    #[must_use]
-    fn estimated_byte_size(width: usize, height: usize) -> usize {
-        // ImageF uses the shared cache-aware aligned stride — see `ImageF::new`.
-        let stride = crate::image::checked_aligned_stride(width).unwrap_or(usize::MAX);
-        let plane = stride
-            .saturating_mul(height)
-            .saturating_mul(core::mem::size_of::<f32>());
-        // PsychoImage(uhf2 + hf2 + mf3 + lf3 = 10) + PrecomputedMask(2).
-        12usize.saturating_mul(plane)
-    }
 }
 
 /// Retained reference-side source data for the strip walker.
@@ -1385,6 +1370,13 @@ impl ButteraugliReference {
         &self.params
     }
 
+    /// Whether this prepared reference includes a half-resolution pyramid level.
+    #[cfg(feature = "zenpsy")]
+    #[must_use]
+    pub(crate) fn has_half(&self) -> bool {
+        self.half.is_some()
+    }
+
     /// A-priori estimate of the heap bytes a reference's **persistent
     /// precompute** will occupy, computed from dimensions + params alone —
     /// *before* the reference is built. This is the multi-resolution psycho
@@ -1409,41 +1401,24 @@ impl ButteraugliReference {
         height: usize,
         params: &ButteraugliParams,
     ) -> usize {
-        if width == 0 || height == 0 {
-            return 0;
-        }
-        let mut total = ScaleData::estimated_byte_size(width, height);
-        // Mirror the `need_half` gate in `new_linear_planar` /
-        // `new`: a half-resolution level is built unless single-resolution
-        // is requested and only when both dims clear the subsample floor.
-        let need_half = !params.single_resolution()
-            && width >= MIN_SIZE_FOR_SUBSAMPLE
-            && height >= MIN_SIZE_FOR_SUBSAMPLE;
-        if need_half {
-            total += ScaleData::estimated_byte_size(width.div_ceil(2), height.div_ceil(2));
-        }
-        total
+        crate::plan::estimated_reference_bytes(width, height, params)
     }
 
     /// Conservative image-buffer estimate for a planar reference and one
     /// planar comparison at a time, including reference construction scratch.
     ///
     /// Reserve this **before** [`Self::new_linear_planar`] and keep the
-    /// reservation through the last comparison. It includes the reference
-    /// pyramid, active scratch and idle pool buffers, with both resolution
-    /// levels and all six Malta filters allowed to execute concurrently.
-    /// Input planes, the caller's output vector, allocator bookkeeping and
-    /// retained freed pages are excluded: this is not a process RSS limit.
+    /// reservation through the last comparison. Computed from the same
+    /// closed-form per-phase model as the optional `zenpsy` resource planner:
+    /// it includes the persistent reference pyramid (`12` aligned planes per
+    /// active scale + `Arc`/pool headers), construction and comparison working
+    /// planes (with both resolution levels and all six Malta filters allowed to
+    /// execute concurrently), and the configured `scratch_cache_bytes` pool
+    /// budget. Input planes, the caller's output vector, allocator bookkeeping
+    /// and retained freed pages are excluded: this is not a process RSS limit.
     /// Concurrent comparisons on the same reference need separate accounting.
     /// Interleaved constructors and strip comparisons are outside this contract.
-    /// Exact planar input is copied directly into image planes; its estimate
-    /// additionally covers half-resolution RGB subsampling and transposed FIR scratch.
-    /// Persistent reference storage has the same twelve-plane layout in both modes.
     ///
-    /// Pool reuse stays within each scale (including nearby padding), so each is charged
-    /// at its own largest plane size, including Malta's four-pixel border and
-    /// SIMD row padding. Idle buffers are charged at full resolution. This
-    /// favors safe admission over a tight prediction of typical memory use.
     /// Returns `None` on arithmetic overflow, and `Some(0)` for empty dimensions.
     #[must_use]
     pub fn estimated_planar_peak_bytes(
@@ -1451,64 +1426,7 @@ impl ButteraugliReference {
         height: usize,
         params: &ButteraugliParams,
     ) -> Option<usize> {
-        if width == 0 || height == 0 {
-            return Some(0);
-        }
-        // All ImageF buffers align rows to 16 floats. Include transposed blur
-        // scratch as well as Malta's PAD=4 border on each edge.
-        let plane = crate::image::padded_plane_bytes;
-        let full = plane(width, height)?;
-        let half = if !params.single_resolution()
-            && width >= MIN_SIZE_FOR_SUBSAMPLE
-            && height >= MIN_SIZE_FOR_SUBSAMPLE
-        {
-            plane(width.div_ceil(2), height.div_ceil(2))?
-        } else {
-            0
-        };
-        // ScaleData: ten PsychoImage planes and two PrecomputedMask planes.
-        let reference = full.checked_add(half)?.checked_mul(12)?;
-        // Per scale, the compare peak retains XYB(3) + PsychoImage(10),
-        // alongside six concurrent Malta calls with two live buffers each
-        // (diffs+padded OR padded+output). Other phases fit below this:
-        // frequency separation adds at most three two-buffer blurs; opsin
-        // holds RGB(3), blurred RGB(3), XYB(3), and half input RGB(3).
-        // Construction's separate pools are also covered by this envelope.
-        let scales = if half == 0 { 1usize } else { 2 };
-        // Construction still uses the default cache; an explicit limit applies
-        // only to the returned comparison pool. Include the larger of the two.
-        let default_cache = full.checked_mul(crate::image::MAX_POOL_BUFFERS)?;
-        let limit = params
-            .scratch_cache_bytes()
-            .or_else(|| crate::image::automatic_scratch_cache_bytes(width, height))?;
-        let cache_bytes = default_cache
-            .max(limit.min(full.checked_mul(crate::image::MAX_CONFIGURED_POOL_BUFFERS)?));
-        let cache_buffers = crate::image::MAX_CONFIGURED_POOL_BUFFERS;
-        let scratch_planes = full.checked_add(half)?.checked_mul(3 + 10 + 6 * 2)?;
-        // The plane count assumes perfect sequential reuse of scratch.
-        // Under rayon concurrency, pipeline phases overlap and concurrent
-        // workers can hold distinct planes live at once. Add a 1/8 concurrency
-        // margin to the scratch term. The admission estimate is conservative
-        // for the scorer geometries checked in benchmarks/ram_audit_2026-12-12.
-        let scratch = scratch_planes
-            .checked_add(scratch_planes / 8)?
-            .checked_add(cache_bytes)?;
-        // Each construction scale owns a pool of at most MAX_POOL_BUFFERS
-        // Vec descriptors; compare shares the full scale's pool.
-        let pool_metadata = scales
-            .checked_mul(cache_buffers)?
-            .checked_mul(core::mem::size_of::<Vec<f32>>())?;
-        let exact_extra = if params.numerics() == crate::Numerics::LibjxlExact {
-            // Exact uses a half-resolution interleaved RGB subsample and
-            // transposed FIR buffers; charge three additional planes per scale.
-            full.checked_add(half)?.checked_mul(3)?
-        } else {
-            0
-        };
-        reference
-            .checked_add(scratch)?
-            .checked_add(pool_metadata)?
-            .checked_add(exact_extra)
+        crate::plan::estimated_planar_peak_bytes(width, height, params)
     }
 
     /// Heap bytes of the **persistent precompute** actually held by this

@@ -177,6 +177,8 @@ pub(crate) mod mask;
 #[allow(dead_code)]
 pub(crate) mod opsin;
 
+pub(crate) mod plan;
+
 pub mod precompute;
 mod progress;
 pub use precompute::{ButteraugliReference, ButteraugliScratch};
