@@ -23,13 +23,9 @@ Butteraugli scores how different two images look to a human, as a pure-Rust, 100
 
 ## Quick start
 
-Add `butteraugli = "0.10"` (default features: `rayon`, `avx512`, `imgref`).
-
-**One-shot compare** of two sRGB images (re-exports `Img`, `ImgRef`, `ImgVec`, `RGB`, `RGB8`):
-
+Add `butteraugli = "0.10"` (default features: `rayon`, `avx512`, `imgref`). **One-shot compare** of two sRGB images:
 ```rust
 use butteraugli::{butteraugli, ButteraugliParams, Img, RGB8};
-
 let (w, h) = (8, 8);
 let reference = Img::new(vec![RGB8::new(128, 128, 128); w * h], w, h);
 let distorted = Img::new(vec![RGB8::new(128, 128, 128); w * h], w, h);
@@ -38,10 +34,8 @@ println!("max={:.4} pnorm3={:.4}", res.score, res.pnorm_3);
 ```
 
 **Reusable reference** for many candidates (packed `&[u8]` sRGB; also works with `default-features = false`):
-
 ```rust
 use butteraugli::{ButteraugliParams, ButteraugliReference};
-
 let (w, h) = (8, 8);
 let ref_rgb = vec![128u8; w * h * 3];
 let reference = ButteraugliReference::new(&ref_rgb, w, h, ButteraugliParams::default())?;
@@ -51,26 +45,32 @@ for candidate in [&ref_rgb] {
 }
 ```
 
-**CLI:** `cargo install butteraugli-cli && butteraugli original.png compressed.jpg` ([`butteraugli-cli`](https://github.com/imazen/butteraugli/tree/main/butteraugli-cli)).
+**With `zenpixels`** (enable feature `zenpsy`; works with or without `imgref`):
+```rust
+use butteraugli::zenpsy_api::zenpixels::{PixelView, formats};
+use butteraugli::zenpsy_api::{EvalOpts, Evaluation, FrameView, score};
+use butteraugli::ButteraugliMetric;
+let rgb = vec![128u8; 8 * 8 * 3];
+let frame = FrameView::from(PixelView::from_bytes(&rgb, 8, 8, &formats::RGB8_SRGB)?);
+let eval = score(&mut ButteraugliMetric::new(), &frame, &frame, EvalOpts::new())?;
+println!("max={:.4}", eval.primary_score().unwrap().value);
+```
+For the generic metric API (`prepare_reference`, `EvalOpts`, maps, cancellation, and `zenpixels-convert` CMS conversion), see the [`zenpsy-api` docs](https://docs.rs/zenpsy-api) and [guide](https://github.com/imazen/zenpixels/blob/main/zenpsy-api/README.md). **CLI:** `cargo install butteraugli-cli && butteraugli original.png compressed.jpg` ([`butteraugli-cli`](https://github.com/imazen/butteraugli/tree/main/butteraugli-cli)).
 
 ## Options reference
 
 | Setting / item | Default | Purpose |
 |---|---|---|
-| `ButteraugliParams::with_intensity_target` | `80.0` nits | Luminance mapped to linear `1.0` (raise for HDR peak nits) |
-| `with_hf_asymmetry` / `with_xmul` | `1.0` / `1.0` | Penalize new HF ringing > blur (`> 1.0`); scale X opponent weight |
-| `with_numerics` | `Numerics::Fast` | `Fast` (SIMD parity) or `LibjxlExact` (libjxl v0.12 op order, always FIR) |
-| `with_single_resolution` | `false` | Skip half-scale pyramid pass (`false` = multi-scale) |
-| `with_compute_diffmap` | `false` | Retain per-pixel difference map (`false` = score-only) |
-| `with_scratch_cache_bytes` | `None` (≤256 MiB) | Idle scratch budget per `ButteraugliReference` (`0` disables cache) |
-| Threading | rayon pool | Controlled via `RAYON_NUM_THREADS`, pool install, or `zenpsy` `EvalOpts::max_threads` |
+| `with_intensity_target` / `with_hf_asymmetry` / `with_xmul` | `80.0` / `1.0` / `1.0` | Linear `1.0` nits (raise for HDR); penalize HF ringing > blur (`> 1.0`); scale X weight |
+| `with_numerics` / `with_single_resolution` / `with_compute_diffmap` | `Fast` / `false` / `false` | `LibjxlExact` matches libjxl v0.12 op order (FIR); skip half-scale; retain diffmap |
+| `with_scratch_cache_bytes` / threading | `None` (≤256 MiB) / rayon | Idle scratch budget per reference (`0` off); `RAYON_NUM_THREADS` or `zenpsy` `max_threads` |
 | `ButteraugliResult` | — | `score` (`max_norm()`), `pnorm_3`, `pnorm(p)`, `diffmap_data()` / `into_diffmap_vec()` (+ `diffmap` with `imgref`) |
 | Feature `imgref` | **on** | Optional `imgref`/`rgb` wrappers & re-exports; drop via `default-features = false` |
 | Feature `rayon` | **on** | Multi-threaded blur and Malta passes |
 | Feature `avx512` | **on** | AVX-512 runtime dispatch when CPU supports it |
 | Feature `linear-planes` | off | Typed strided planar linear-light `f32` `Scorer` (no interleave step) |
 | Feature `jxl-xyb` | off | Fast analytic ISO/IEC 18181-1 XYB bridge (default opsin only, no CMS, within `2e-4` score) |
-| Feature `zenpsy` | off | `zenpsy-api` 0.1 / `zenpixels` 0.6 metric adapter (BT.709 sRGB/linear; CMS via `zenpixels-convert`) |
+| Feature `zenpsy` | off | `zenpsy-api` 0.1 / `zenpixels` 0.6 metric adapter (`ButteraugliMetric`; CMS via `zenpixels-convert`) |
 | Feature `iir-blur` | off | O(N) recursive Gaussian (faster off AVX-512; **not** libjxl score-parity) |
 
 ## More documentation

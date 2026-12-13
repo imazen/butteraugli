@@ -54,6 +54,25 @@
 //! # }
 //! ```
 //!
+//! With `zenpixels` (feature `zenpsy`; works with or without `imgref`):
+//!
+//! ```rust
+//! # #[cfg(feature = "zenpsy")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use butteraugli::zenpsy_api::zenpixels::{PixelView, formats};
+//! use butteraugli::zenpsy_api::{EvalOpts, Evaluation, FrameView, score};
+//! use butteraugli::ButteraugliMetric;
+//!
+//! let rgb = vec![128u8; 8 * 8 * 3];
+//! let frame = FrameView::from(PixelView::from_bytes(&rgb, 8, 8, &formats::RGB8_SRGB)?);
+//! let eval = score(&mut ButteraugliMetric::new(), &frame, &frame, EvalOpts::new())?;
+//! assert!(eval.primary_score().unwrap().value < 0.01);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "zenpsy"))]
+//! # fn main() {}
+//! ```
+//!
 //! ## Input scaling and `intensity_target`
 //!
 //! Butteraugli models absolute luminance. Input pixel values are mapped to

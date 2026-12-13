@@ -148,20 +148,23 @@ the halo overlap via `ButteraugliStripConfig::with_halo_rows`
 
 ## `zenpsy` adapter (`zenpsy`)
 
-The optional `zenpsy` feature (works with or without `imgref`) exposes the
-`zenpsy-api` 0.1 adapter (`ButteraugliMetric`, `PreparedButteraugli`,
-`ButteraugliRegion`) over `zenpixels` 0.6 frames (re-exported as
-`zenpsy_api::zenpixels`):
+Enable `zenpsy` (works with or without `imgref`) to use Butteraugli through the
+shared [`zenpsy-api`](https://docs.rs/zenpsy-api) 0.1 trait contract (generic
+usage, `EvalOpts`, and CMS conversion live in the
+[`zenpsy-api` guide](https://github.com/imazen/zenpixels/blob/main/zenpsy-api/README.md)):
 
-- Owned reference preparation, pooled diagnostic lending, score-only defaults,
-  and parent-cache region scoring (`PrepareRegion`).
-- Accepts BT.709 sRGB `RGB8` or linear BT.709 `RGBF32` packed/planar input
-  (minimum 8×8) and refuses ICC, wide-gamut, alpha, or HDR frames; convert
-  arbitrary frames with `zenpixels-convert` (`cms-lcms`) first — see
-  [Color-managed `zenpixels` frames](SCORING.md#color-managed-zenpixels-frames-zenpsy).
-- Opt-in diagnostic map key: `butteraugli.diffmap`.
-- `EvalOpts::max_threads` acts as a worker ceiling (runs serially when the
-  current rayon pool is larger), with bit-identical output.
+- **Adapter types:** `ButteraugliMetric` (`ButteraugliMetric::with_params(ButteraugliParams)`),
+  `PreparedButteraugli` (`PrepareReference`), and `ButteraugliRegion` (`PrepareRegion`,
+  zero-copy parent-cache slicing).
+- **Score & map keys:** primary `"butteraugli_max"`, secondary
+  `"butteraugli_pnorm3"`, and opt-in diagnostic map `ButteraugliMetric::MAP_KEY`
+  (`"butteraugli.diffmap"`). Map generation is controlled per call by `EvalOpts`
+  (score-only by default, overriding `ButteraugliParams::with_compute_diffmap`).
+- **Accepted inputs & threading:** BT.709 `RGB8_SRGB` or linear BT.709
+  `RGBF32_LINEAR` packed/planar frames (≥ 8×8; refuses ICC, wide-gamut, alpha,
+  or HDR — see [SCORING.md](SCORING.md#color-managed-zenpixels-frames-zenpsy)).
+  `EvalOpts::max_threads` caps parallelism (running serially when the current
+  rayon pool is larger), bit-identical.
 
 ## Cooperative cancellation (`enough::Stop`)
 
