@@ -14,7 +14,9 @@ use crate::opsin::linear_rgb_to_xyb_butteraugli_stop;
 use crate::psycho::{PsychoImage, separate_frequencies_owned};
 use crate::{ButteraugliError, ButteraugliParams};
 use enough::Stop;
+#[cfg(feature = "imgref")]
 use imgref::ImgRef;
+#[cfg(feature = "imgref")]
 use rgb::{RGB, RGB8};
 
 #[cfg(feature = "rayon")]
@@ -82,6 +84,7 @@ where
 }
 
 /// Internal result type for diff module (uses ImageF, not ImgVec).
+#[cfg_attr(not(feature = "imgref"), allow(dead_code))]
 pub(crate) struct InternalResult {
     pub score: f64,
     /// libjxl-style 3-norm precomputed during the score reduction pass.
@@ -964,6 +967,7 @@ pub(crate) fn compute_diffmap_single_resolution_linear(
 }
 
 /// Score-only multiresolution butteraugli reduction with zero full-resolution diffmap allocation.
+#[cfg_attr(not(feature = "imgref"), allow(dead_code))]
 fn compute_score_only_multiresolution_linear(
     rgb1: &[f32],
     rgb2: &[f32],
@@ -1127,6 +1131,7 @@ pub fn compute_butteraugli_linear_impl(
     )
 }
 
+#[cfg_attr(not(feature = "imgref"), allow(dead_code))]
 fn compute_butteraugli_linear_impl_mode(
     rgb1: &[f32],
     rgb2: &[f32],
@@ -1231,6 +1236,7 @@ fn compute_butteraugli_linear_impl_mode(
 }
 
 /// Implementation of butteraugli comparison for ImgRef<RGB8>.
+#[cfg(feature = "imgref")]
 pub(crate) fn compute_butteraugli_imgref(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -1260,6 +1266,7 @@ pub(crate) fn compute_butteraugli_imgref(
 
 /// Converts ImgRef<RGB8> directly to interleaved linear f32, skipping
 /// intermediate Vec<u8> allocation.
+#[cfg(feature = "imgref")]
 pub(crate) fn imgref_srgb_to_linear_f32(img: ImgRef<RGB8>) -> Vec<f32> {
     let lut = &*crate::opsin::SRGB_TO_LINEAR_LUT;
     let width = img.width();
@@ -1276,6 +1283,7 @@ pub(crate) fn imgref_srgb_to_linear_f32(img: ImgRef<RGB8>) -> Vec<f32> {
 }
 
 /// Implementation of butteraugli comparison for ImgRef<RGB<f32>>.
+#[cfg(feature = "imgref")]
 pub(crate) fn compute_butteraugli_linear_imgref(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -1302,6 +1310,7 @@ pub(crate) fn compute_butteraugli_linear_imgref(
 }
 
 /// Converts ImgRef<RGB<f32>> to a contiguous Vec<f32> in RGB order.
+#[cfg(feature = "imgref")]
 pub(crate) fn imgref_rgbf32_to_f32_vec(img: ImgRef<RGB<f32>>) -> Vec<f32> {
     let width = img.width();
     let height = img.height();

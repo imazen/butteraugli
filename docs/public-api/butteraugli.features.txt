@@ -1,5 +1,5 @@
 # butteraugli public API — additions from non-default features
-# features: avx512,corpus-tests,iir-blur,jxl-xyb,linear-planes,rayon,zenpsy
+# features: avx512,corpus-tests,iir-blur,imgref,jxl-xyb,linear-planes,rayon,zenpsy
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -12,7 +12,7 @@
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        12
 #   pub consts/statics                          2
-#   inherent methods                           45
+#   inherent methods                           48
 #   struct fields                               3
 #   enum variants                               5
 #   re-exports                                  1
@@ -23,10 +23,10 @@
 # per-module pub lines:
 #   (root)                           10
 #   jxl_xyb                           3
-#   linear_planes                    53
+#   linear_planes                    56
 #   precompute                        4
 
-## items (70 lines)
+## items (73 lines)
 
 pub use zenpsy_api
 pub mod jxl_xyb
@@ -81,6 +81,9 @@ pub fn linear_planes::ScorerBuilder::with_xmul(self, f32) -> Self
 pub linear_planes::Scores::diffmap: core::option::Option<imgref::ImgVec<f32>>
 pub linear_planes::Scores::max_norm: f64
 pub linear_planes::Scores::pnorm_3: f64
+pub fn linear_planes::Scores::diffmap_data(&self) -> core::option::Option<&[f32]>
+pub fn linear_planes::Scores::diffmap_dimensions(&self) -> core::option::Option<(usize, usize)>
+pub fn linear_planes::Scores::into_diffmap_vec(self) -> core::option::Option<alloc::vec::Vec<f32>>
 pub struct linear_planes::StripMode
 pub fn linear_planes::StripMode::halo_rows(&self) -> usize
 pub fn linear_planes::StripMode::new(u32) -> Self

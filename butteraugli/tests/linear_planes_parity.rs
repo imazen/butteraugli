@@ -18,13 +18,13 @@
 use butteraugli::linear_planes::{
     LinearPlanes, Resolution, Scorer, ScorerBuilder, StripMode, Walk,
 };
-use butteraugli::{
-    ButteraugliParams, ButteraugliReference, ButteraugliStripConfig, Img, RGB,
-    butteraugli_linear_strip_with_config,
-};
+use butteraugli::{ButteraugliParams, ButteraugliReference, ButteraugliStripConfig};
+#[cfg(feature = "imgref")]
+use butteraugli::{Img, RGB, butteraugli_linear_strip_with_config};
 
 /// One image expressed as an interleaved `RGB<f32>` pair, for comparing
 /// against the interleaved strip free functions.
+#[cfg(feature = "imgref")]
 type InterleavedPair = (Img<Vec<RGB<f32>>>, Img<Vec<RGB<f32>>>);
 
 /// Deterministic pseudo-image with structure at several frequencies, so the
@@ -97,6 +97,7 @@ impl Pair {
 
     /// Interleaved `RGB<f32>` views of the used region, for the strip
     /// free-function comparison.
+    #[cfg(feature = "imgref")]
     fn interleaved(&self) -> InterleavedPair {
         let mut a = Vec::with_capacity(self.w * self.h);
         let mut b = Vec::with_capacity(self.w * self.h);
@@ -108,6 +109,21 @@ impl Pair {
             }
         }
         (Img::new(a, self.w, self.h), Img::new(b, self.w, self.h))
+    }
+
+    /// Flat interleaved linear `f32` buffers (R, G, B per pixel), usable
+    /// without the `imgref` feature.
+    fn interleaved_flat(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut a = Vec::with_capacity(self.w * self.h * 3);
+        let mut b = Vec::with_capacity(self.w * self.h * 3);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let i = y * self.stride + x;
+                a.extend_from_slice(&[self.r_ref[i], self.g_ref[i], self.b_ref[i]]);
+                b.extend_from_slice(&[self.r_dis[i], self.g_dis[i], self.b_dis[i]]);
+            }
+        }
+        (a, b)
     }
 }
 
@@ -190,10 +206,12 @@ fn whole_image_diffmap_matches_reference_api_pixel_for_pixel() {
         .compare_linear_planar(&p.r_dis, &p.g_dis, &p.b_dis, stride)
         .unwrap();
 
-    let new_dm = new.diffmap.expect("diffmap requested");
-    let old_dm = old.diffmap.expect("reference API returns a diffmap");
-    assert_eq!((new_dm.width(), new_dm.height()), (w, h));
-    assert_eq!(new_dm.buf().as_slice(), old_dm.buf().as_slice());
+    assert_eq!(new.diffmap_dimensions(), Some((w, h)));
+    assert_eq!(old.diffmap_dimensions(), Some((w, h)));
+    assert_eq!(
+        new.diffmap_data().expect("diffmap requested"),
+        old.diffmap_data().expect("reference API returns a diffmap")
+    );
 }
 
 #[test]
@@ -208,7 +226,7 @@ fn score_into_matches_reference_api_into() {
     let mut new_buf = Vec::new();
     let new = scorer.score_into(&p.distorted(), &mut new_buf).unwrap();
     assert!(
-        new.diffmap.is_none(),
+        new.diffmap_data().is_none(),
         "score_into writes into the caller buffer"
     );
 
@@ -237,7 +255,7 @@ fn diffmap_is_absent_unless_requested() {
     let p = Pair::new(64, 48, 64);
     let scorer = Scorer::new(&p.reference()).unwrap();
     let s = scorer.score(&p.distorted()).unwrap();
-    assert!(s.diffmap.is_none());
+    assert!(s.diffmap_data().is_none());
     assert!(s.max_norm > 0.0 && s.pnorm_3 > 0.0);
 }
 
@@ -251,15 +269,11 @@ fn strip_case(w: usize, h: usize, mode: StripMode, builder: ScorerBuilder) {
         .unwrap();
     let new = scorer.score(&p.distorted()).unwrap();
 
-    let (a, b) = p.interleaved();
-    let old = butteraugli_linear_strip_with_config(
-        a.as_ref(),
-        b.as_ref(),
-        &params,
-        mode.rows(),
-        ButteraugliStripConfig::from(mode),
-    )
-    .unwrap();
+    let (a_flat, b_flat) = p.interleaved_flat();
+    let ref_old = ButteraugliReference::new_linear(&a_flat, w, h, params.clone()).unwrap();
+    let old = ref_old
+        .compare_linear_strip_with_config(&b_flat, mode.rows(), ButteraugliStripConfig::from(mode))
+        .unwrap();
 
     assert_eq!(
         new.max_norm, old.score,
@@ -270,6 +284,21 @@ fn strip_case(w: usize, h: usize, mode: StripMode, builder: ScorerBuilder) {
         "strip pnorm_3 diverged at {w}x{h}"
     );
     assert!(new.max_norm > 0.0, "test images must actually differ");
+
+    #[cfg(feature = "imgref")]
+    {
+        let (a, b) = p.interleaved();
+        let free_old = butteraugli_linear_strip_with_config(
+            a.as_ref(),
+            b.as_ref(),
+            &params,
+            mode.rows(),
+            ButteraugliStripConfig::from(mode),
+        )
+        .unwrap();
+        assert_eq!(new.max_norm, free_old.score);
+        assert_eq!(new.pnorm_3, free_old.pnorm_3);
+    }
 }
 
 #[test]
@@ -310,19 +339,34 @@ fn strip_diffmap_matches_free_function() {
         .unwrap();
     let new = scorer.score(&p.distorted()).unwrap();
 
-    let (a, b) = p.interleaved();
-    let old = butteraugli_linear_strip_with_config(
-        a.as_ref(),
-        b.as_ref(),
-        &ButteraugliParams::new().with_compute_diffmap(true),
-        mode.rows(),
-        ButteraugliStripConfig::from(mode),
+    let (a_flat, b_flat) = p.interleaved_flat();
+    let old = ButteraugliReference::new_linear(
+        &a_flat,
+        w,
+        h,
+        ButteraugliParams::new().with_compute_diffmap(true),
     )
+    .unwrap()
+    .compare_linear_strip_with_config(&b_flat, mode.rows(), ButteraugliStripConfig::from(mode))
     .unwrap();
 
-    let new_dm = new.diffmap.expect("diffmap requested");
-    let old_dm = old.diffmap.expect("strip walker returns a diffmap");
-    assert_eq!(new_dm.buf().as_slice(), old_dm.buf().as_slice());
+    let new_dm = new.diffmap_data().expect("diffmap requested");
+    let old_dm = old.diffmap_data().expect("strip walker returns a diffmap");
+    assert_eq!(new_dm, old_dm);
+
+    #[cfg(feature = "imgref")]
+    {
+        let (a, b) = p.interleaved();
+        let free_old = butteraugli_linear_strip_with_config(
+            a.as_ref(),
+            b.as_ref(),
+            &ButteraugliParams::new().with_compute_diffmap(true),
+            mode.rows(),
+            ButteraugliStripConfig::from(mode),
+        )
+        .unwrap();
+        assert_eq!(new_dm, free_old.diffmap_data().unwrap());
+    }
 }
 
 #[test]

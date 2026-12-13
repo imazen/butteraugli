@@ -1,5 +1,7 @@
 #![cfg(feature = "zenpsy")]
-use butteraugli::{ButteraugliMetric, ButteraugliParams, ButteraugliReference, Img, Numerics};
+#[cfg(feature = "imgref")]
+use butteraugli::Img;
+use butteraugli::{ButteraugliMetric, ButteraugliParams, ButteraugliReference, Numerics};
 use zenpsy_api::{
     zenpixels::{PixelRect, PixelView, formats},
     *,
@@ -53,16 +55,12 @@ fn cold_warm_lending_maps_score_only_and_native_parity() {
                 assert_eq!(e.primary_score().unwrap().value.to_bits(), expected[0]);
                 assert_eq!(e.primary_map().is_some(), opts.diagnostics());
                 if let Some(m) = e.primary_map() {
+                    let native_dm = native.diffmap_data().unwrap();
                     for y in 0..25 {
+                        let start = y as usize * 33;
                         assert_eq!(
                             m.values.row_as::<f32>(y).unwrap(),
-                            native
-                                .diffmap
-                                .as_ref()
-                                .unwrap()
-                                .rows()
-                                .nth(y as usize)
-                                .unwrap()
+                            &native_dm[start..start + 33]
                         );
                     }
                 }
@@ -95,40 +93,48 @@ fn real_regions_outlive_source_and_match_native_parent_slicing() {
     let out = region
         .evaluate(&frame(&c, 31, 25), EvalOpts::new().with_native_map())
         .unwrap();
-    // Match native fast LUT exactly via source conversion exposed by new().
-    let linear = ButteraugliReference::new(&c, 31, 25, ButteraugliParams::default())
-        .unwrap()
-        .source_linear_rgb_owned()
-        .unwrap();
-    let p: [Vec<f32>; 3] = core::array::from_fn(|channel| {
-        linear
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|p| p[channel])
-            .collect()
-    });
-    let expected = native
-        .compare_region_linear_planes_with(
-            (2, 4, 31, 25),
-            core::array::from_fn(|i| Img::new(&p[i][..], 31, 25)),
-            &mut butteraugli::ButteraugliScratch::default(),
-            &enough::Unstoppable,
-            |s, p, m| {
-                (
-                    s.to_bits(),
-                    p.to_bits(),
-                    m.rows().flatten().copied().collect::<Vec<_>>(),
-                )
-            },
-        )
-        .unwrap();
-    assert_eq!(values(&out), vec![expected.0, expected.1]);
-    let m = out.maps().next().unwrap();
-    let map: Vec<_> = (0..25)
-        .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
-        .collect();
-    assert_eq!(map, expected.2);
+    #[cfg(feature = "imgref")]
+    {
+        // Match native fast LUT exactly via source conversion exposed by new().
+        let linear = ButteraugliReference::new(&c, 31, 25, ButteraugliParams::default())
+            .unwrap()
+            .source_linear_rgb_owned()
+            .unwrap();
+        let p: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+            linear
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| p[channel])
+                .collect()
+        });
+        let expected = native
+            .compare_region_linear_planes_with(
+                (2, 4, 31, 25),
+                core::array::from_fn(|i| Img::new(&p[i][..], 31, 25)),
+                &mut butteraugli::ButteraugliScratch::default(),
+                &enough::Unstoppable,
+                |s, p, m| {
+                    (
+                        s.to_bits(),
+                        p.to_bits(),
+                        m.rows().flatten().copied().collect::<Vec<_>>(),
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(values(&out), vec![expected.0, expected.1]);
+        let m = out.maps().next().unwrap();
+        let map: Vec<_> = (0..25)
+            .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
+            .collect();
+        assert_eq!(map, expected.2);
+    }
+    #[cfg(not(feature = "imgref"))]
+    {
+        let _ = &native;
+        assert_eq!(out.maps().count(), 1);
+    }
     let none = region
         .evaluate(&frame(&c, 31, 25), EvalOpts::new())
         .unwrap();

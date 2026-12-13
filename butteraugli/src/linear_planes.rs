@@ -7,7 +7,7 @@
 //! reference. It is a thin, allocation-conscious wrapper over the same
 //! reference-precompute and strip-walker code paths the default API uses;
 //! every score it returns is bit-identical to the corresponding
-//! [`ButteraugliReference`] / [`crate::butteraugli_linear_strip`] call (see
+//! [`ButteraugliReference`] / `butteraugli_linear_strip` call (see
 //! *Parity* below).
 //!
 //! It exists because the previous way to reach these code paths was the
@@ -22,9 +22,10 @@
 //!
 //! - **Three separate channel planes** (`r`, `g`, `b`), each `f32`.
 //! - **`width` × `height`** in pixels, both ≥ 8. Unlike
-//!   [`crate::butteraugli`], this API does *not* reflect-pad sub-8px input —
-//!   it rejects it with [`ButteraugliError::ImageTooSmall`], because a
-//!   caller holding planar buffers is in a position to pad deliberately.
+//!   `butteraugli` (with the `imgref` feature), this API does *not* reflect-pad
+//!   sub-8px input — it rejects it with [`ButteraugliError::ImageTooSmall`],
+//!   because a caller holding planar buffers is in a position to pad
+//!   deliberately.
 //! - **`stride`** in *pixels* (not bytes), ≥ `width`. Each plane must hold at
 //!   least `stride * height` elements. Row `y` of channel `c` is
 //!   `c[y * stride .. y * stride + width]`; the `stride - width` trailing
@@ -70,7 +71,7 @@
 //!
 //! let scores = scorer.score(&reference)?;
 //! assert!(scores.max_norm < 0.01);
-//! assert!(scores.diffmap.is_some());
+//! assert!(scores.diffmap_data().is_some());
 //! # Ok::<(), butteraugli::ButteraugliError>(())
 //! ```
 //!
@@ -96,9 +97,9 @@
 //! [`Scores`] always carries both aggregations:
 //! [`max_norm`](Scores::max_norm) (the historical butteraugli score, `<1.0`
 //! good / `>2.0` bad) and [`pnorm_3`](Scores::pnorm_3) (the libjxl 3-norm
-//! that `butteraugli_main --pnorm` reports). The per-pixel
-//! [`diffmap`](Scores::diffmap) is produced only when
-//! [`ScorerBuilder::with_diffmap`] was set.
+//! that `butteraugli_main --pnorm` prints). The per-pixel diffmap
+//! ([`Scores::diffmap_data`] / `Scores::diffmap` when `imgref` is enabled) is
+//! produced only when [`ScorerBuilder::with_diffmap`] was set.
 //!
 //! # Parity
 //!
@@ -109,7 +110,7 @@
 //! | mode | equivalent default-API call |
 //! |---|---|
 //! | [`Walk::WholeImage`] | [`ButteraugliReference::new_linear_planar`] + [`ButteraugliReference::compare_linear_planar`] |
-//! | [`Walk::Strip`] | [`crate::butteraugli_linear_strip_with_config`] |
+//! | [`Walk::Strip`] | [`ButteraugliReference::compare_linear_strip_with_config`] / `butteraugli_linear_strip_with_config` |
 //!
 //! `tests/linear_planes_parity.rs` asserts exactly that, with no tolerance.
 //!
@@ -148,6 +149,7 @@
 //! when the whole-image working set is what you are bounding.
 
 use enough::Stop;
+#[cfg(feature = "imgref")]
 use imgref::ImgVec;
 
 use crate::precompute::ButteraugliReference;
@@ -445,15 +447,113 @@ pub struct Scores {
     pub pnorm_3: f64,
     /// Per-pixel difference map, `width × height`, present only when
     /// [`ScorerBuilder::with_diffmap`] was enabled.
+    ///
+    /// Available when the default-on `imgref` feature is enabled. Without
+    /// `imgref`, use [`Self::diffmap_data`], [`Self::diffmap_dimensions`], or
+    /// [`Self::into_diffmap_vec`].
+    #[cfg(feature = "imgref")]
     pub diffmap: Option<ImgVec<f32>>,
+    #[cfg(not(feature = "imgref"))]
+    diffmap_buf: Option<(Vec<f32>, usize, usize)>,
 }
 
 impl Scores {
     fn from_result(r: ButteraugliResult) -> Self {
-        Self {
-            max_norm: r.score,
-            pnorm_3: r.pnorm_3,
-            diffmap: r.diffmap,
+        #[cfg(feature = "imgref")]
+        {
+            Self {
+                max_norm: r.score,
+                pnorm_3: r.pnorm_3,
+                diffmap: r.diffmap,
+            }
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            let max_norm = r.score;
+            let pnorm_3 = r.pnorm_3;
+            Self {
+                max_norm,
+                pnorm_3,
+                diffmap_buf: r.into_diffmap_parts(),
+            }
+        }
+    }
+
+    fn score_only(max_norm: f64, pnorm_3: f64) -> Self {
+        #[cfg(feature = "imgref")]
+        {
+            Self {
+                max_norm,
+                pnorm_3,
+                diffmap: None,
+            }
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            Self {
+                max_norm,
+                pnorm_3,
+                diffmap_buf: None,
+            }
+        }
+    }
+
+    fn clear_diffmap(&mut self) {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap = None;
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf = None;
+        }
+    }
+
+    /// Tightly packed row-major per-pixel difference map (`width * height`
+    /// elements), present only when [`ScorerBuilder::with_diffmap`] was
+    /// enabled.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn diffmap_data(&self) -> Option<&[f32]> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.as_ref().map(|dm| dm.buf().as_slice())
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.as_ref().map(|(buf, _, _)| buf.as_slice())
+        }
+    }
+
+    /// Dimensions `(width, height)` of the difference map, if present.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn diffmap_dimensions(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.as_ref().map(|dm| (dm.width(), dm.height()))
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.as_ref().map(|&(_, w, h)| (w, h))
+        }
+    }
+
+    /// Consumes the scores and returns the tightly packed row-major difference
+    /// map buffer (`width * height` elements), if present.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn into_diffmap_vec(self) -> Option<Vec<f32>> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.map(imgref::Img::into_buf)
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.map(|(buf, _, _)| buf)
         }
     }
 }
@@ -546,9 +646,9 @@ impl ScorerBuilder {
         self
     }
 
-    /// Produce [`Scores::diffmap`] on every score call. Default `false`
-    /// (cheaper — whole-image comparisons stream the score reduction without
-    /// allocating a full-resolution diffmap).
+    /// Produce a per-pixel diffmap ([`Scores::diffmap_data`] / `Scores::diffmap`)
+    /// on every score call. Default `false` (cheaper — whole-image comparisons
+    /// stream the score reduction without allocating a full-resolution diffmap).
     #[must_use]
     pub fn with_diffmap(mut self, diffmap: bool) -> Self {
         self.diffmap = diffmap;
@@ -789,7 +889,7 @@ impl Scorer {
                 .map(|r| {
                     let mut s = Scores::from_result(r);
                     if !self.diffmap {
-                        s.diffmap = None;
+                        s.clear_diffmap();
                     }
                     s
                 }),
@@ -813,9 +913,8 @@ impl Scorer {
     ///
     /// `diffmap_out` is resized to `width * height` and fully overwritten;
     /// reusing one `Vec` across calls avoids a `width * height * 4`-byte
-    /// allocation per score. The returned [`Scores`] has
-    /// [`diffmap`](Scores::diffmap) set to `None` — the pixels are in
-    /// `diffmap_out`.
+    /// allocation per score. The returned [`Scores`] carries no diffmap
+    /// ([`Scores::diffmap_data`] is `None`) — the pixels are in `diffmap_out`.
     ///
     /// Available in both walk modes. In [`Walk::WholeImage`] mode the
     /// diffmap is written directly into `diffmap_out` regardless of the
@@ -845,11 +944,7 @@ impl Scorer {
                 if !max_norm.is_finite() || !pnorm_3.is_finite() {
                     return Err(ButteraugliError::NonFiniteResult);
                 }
-                Ok(Scores {
-                    max_norm,
-                    pnorm_3,
-                    diffmap: None,
-                })
+                Ok(Scores::score_only(max_norm, pnorm_3))
             }
             Backing::Strip { reference, mode } => {
                 let result = run_strip_walker_linear(
@@ -863,12 +958,10 @@ impl Scorer {
                     true,
                     &enough::Unstoppable,
                 )?;
-                *diffmap_out = result.diffmap.map_or_else(Vec::new, imgref::Img::into_buf);
-                Ok(Scores {
-                    max_norm: result.score,
-                    pnorm_3: result.pnorm_3,
-                    diffmap: None,
-                })
+                let max_norm = result.score;
+                let pnorm_3 = result.pnorm_3;
+                *diffmap_out = result.into_diffmap_vec().unwrap_or_default();
+                Ok(Scores::score_only(max_norm, pnorm_3))
             }
         }
     }
@@ -990,7 +1083,7 @@ mod tests {
         let s = scorer.score(&planes).unwrap();
         assert!(s.max_norm < 0.01, "max_norm = {}", s.max_norm);
         assert!(s.pnorm_3 < 0.01, "pnorm_3 = {}", s.pnorm_3);
-        assert!(s.diffmap.is_none());
+        assert!(s.diffmap_data().is_none());
     }
 
     #[test]
@@ -1034,8 +1127,8 @@ mod tests {
         let dp = LinearPlanes::new(&distorted, &distorted, &distorted, w, h).unwrap();
         let scorer = Scorer::builder().with_diffmap(true).build(&rp).unwrap();
         let s = scorer.score(&dp).unwrap();
-        let dm = s.diffmap.expect("diffmap requested");
-        assert_eq!((dm.width(), dm.height()), (w, h));
+        assert_eq!(s.diffmap_dimensions(), Some((w, h)));
+        assert_eq!(s.diffmap_data().expect("diffmap requested").len(), w * h);
     }
 
     #[test]
@@ -1051,7 +1144,7 @@ mod tests {
         let into = scorer.score_into(&dp, &mut buf).unwrap();
         assert_eq!(owned.max_norm, into.max_norm);
         assert_eq!(owned.pnorm_3, into.pnorm_3);
-        assert_eq!(owned.diffmap.unwrap().buf().as_slice(), buf.as_slice());
+        assert_eq!(owned.diffmap_data().unwrap(), buf.as_slice());
     }
 
     #[test]

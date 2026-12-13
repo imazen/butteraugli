@@ -55,8 +55,8 @@ fn byte_budgets_preserve_strided_scores_and_bound_idle_storage() {
                         assert_eq!(actual.score, expected.score);
                         assert_eq!(actual.pnorm_3, expected.pnorm_3);
                         assert_eq!(
-                            actual.diffmap.unwrap().buf(),
-                            expected.diffmap.as_ref().unwrap().buf()
+                            actual.diffmap_data().unwrap(),
+                            expected.diffmap_data().unwrap()
                         );
                         assert!(r.memory_bytes() - r.precompute_bytes() <= bytes);
                         if bytes < size_of::<f32>() {

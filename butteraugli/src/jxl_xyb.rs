@@ -1,19 +1,28 @@
-//! Standard ISO/IEC 18181-1 XYB (default opsin matrix/bias) to Butteraugli.
+//! Fast analytic bridge from standard ISO/IEC 18181-1 XYB to Butteraugli.
 //!
-//! XYB is not Butteraugli's adapted opsin space. This bridge composes the
-//! standard inverse matrix with Butteraugli's absorbance matrix, reconstructing
-//! raw absorbances directly: `raw_ba = I_B * (255 / I_J) * A * cube + A_unit`.
-//! It blurs these raw planes and downsamples them linearly for the second scale.
-//! Custom JXL opsin matrices, quantized/scaled encoder XYB and LibjxlExact
-//! numerics are refused. Inputs must already have inverse XYB scaling applied.
-use crate::image::{BufferPool, Image3F};
+//! XYB is not Butteraugli's adapted opsin space. This module is a **fast
+//! analytic bridge** for standard ISO/IEC 18181-1 XYB using the default opsin
+//! matrix and bias only (constants from libjxl `opsin_params.h`, no CMS): it
+//! composes the standard inverse opsin matrix with Butteraugli's absorbance
+//! matrix to reconstruct raw absorbances directly:
+//! `raw_ba = I_B * (255 / I_J) * A * cube + A_unit`.
+//! It blurs those raw planes and downsamples them linearly for the second scale.
+//!
+//! **Parity note:** This bridge is **not bit-identical** to converting
+//! `XYB -> linear RGB -> butteraugli` (within `2e-4` on score and `pnorm_3`,
+//! and `2e-3` on diffmap pixels per its unit test).
+//!
+//! **Refusals:** Custom JXL opsin matrices, quantized/scaled encoder XYB, and
+//! [`Numerics::LibjxlExact`] are refused. Inputs must already have inverse XYB
+//! scaling applied.
+use crate::image::{BufferPool, Image3F, PlaneView};
 use crate::psycho::PsychoImage;
 use crate::{ButteraugliError, ButteraugliParams, Numerics};
 
 /// Strided standardized XYB planes, with source intensity in cd/m².
 #[derive(Clone, Copy)]
 pub struct JxlXyb<'a> {
-    planes: [imgref::ImgRef<'a, f32>; 3],
+    planes: [PlaneView<'a, f32>; 3],
     source_intensity_target: f32,
 }
 impl<'a> JxlXyb<'a> {
@@ -53,7 +62,7 @@ impl<'a> JxlXyb<'a> {
                 reason: "must be finite and positive",
             });
         }
-        let planes = planes.map(|p| imgref::Img::new_stride(p, width, height, stride));
+        let planes = planes.map(|p| PlaneView::new_stride(p, width, height, stride));
         for p in planes {
             for row in p.rows() {
                 crate::check_finite_f32(row, "JXL XYB")?;
@@ -216,7 +225,7 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ButteraugliReference, Img};
+    use crate::ButteraugliReference;
     fn sample(w: usize, h: usize, ij: f32, delta: f32) -> [Vec<f32>; 3] {
         let m = [
             [0.30, 0.622, 0.078],
@@ -279,9 +288,8 @@ mod tests {
                     let actual = direct.compare_jxl_xyb(&bview).unwrap();
                     let ar = inverse(&a, ij);
                     let br = inverse(&b, ij);
-                    let reference = ButteraugliReference::new_linear_planes(
-                        core::array::from_fn(|c| Img::new(&ar[c][..], w, h)),
-                        params,
+                    let reference = ButteraugliReference::new_linear_planar(
+                        &ar[0], &ar[1], &ar[2], w, h, w, params,
                     )
                     .unwrap();
                     let expected = reference
@@ -295,12 +303,11 @@ mod tests {
                         expected.score
                     );
                     assert!((actual.pnorm_3 - expected.pnorm_3).abs() < 2e-4);
-                    for (a, b) in actual
-                        .diffmap
+                    for (&a, &b) in actual
+                        .diffmap_data()
                         .unwrap()
-                        .rows()
-                        .flatten()
-                        .zip(expected.diffmap.unwrap().rows().flatten())
+                        .iter()
+                        .zip(expected.diffmap_data().unwrap().iter())
                     {
                         assert!(
                             (a - b).abs() < 2e-3,

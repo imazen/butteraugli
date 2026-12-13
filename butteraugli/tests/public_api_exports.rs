@@ -1,4 +1,5 @@
 //! Compile and exercise the generic RGB root export independently of rustdoc's inventory.
+#![cfg(feature = "imgref")]
 use butteraugli::{ButteraugliParams, ButteraugliReference, Img, RGB};
 
 #[test]

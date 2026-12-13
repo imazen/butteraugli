@@ -17,10 +17,12 @@
 //!
 //! ## Example
 //!
+//! With the default-on `imgref` feature:
+//!
 //! ```rust
-//! use butteraugli::{butteraugli, ButteraugliParams};
-//! use imgref::Img;
-//! use rgb::RGB8;
+//! # #[cfg(feature = "imgref")]
+//! # {
+//! use butteraugli::{butteraugli, ButteraugliParams, Img, RGB8};
 //!
 //! // Create two 8x8 RGB images. Images smaller than 8x8 (down to 1x1)
 //! // are reflect(mirror)-padded up to the 8x8 floor and scored too.
@@ -38,6 +40,20 @@
 //!
 //! // Identical images should have score ~0
 //! assert!(result.score < 0.01);
+//! # }
+//! ```
+//!
+//! Without `imgref` (`default-features = false`), use the slice+stride
+//! [`ButteraugliReference`] API directly:
+//!
+//! ```rust
+//! use butteraugli::{ButteraugliParams, ButteraugliReference};
+//!
+//! let (width, height) = (8, 8);
+//! let rgb: Vec<u8> = (0..width * height * 3).map(|i| (i % 256) as u8).collect();
+//! let reference = ButteraugliReference::new(&rgb, width, height, ButteraugliParams::default()).unwrap();
+//! let result = reference.compare(&rgb).unwrap();
+//! assert!(result.score < 0.01);
 //! ```
 //!
 //! ## Input scaling and `intensity_target`
@@ -45,9 +61,10 @@
 //! Butteraugli models absolute luminance. Input pixel values are mapped to
 //! nits (cd/m²) before the opsin stage:
 //!
-//! - [`butteraugli`] takes gamma-encoded sRGB u8; each channel is decoded
-//!   with the sRGB EOTF to linear `[0.0, 1.0]`.
-//! - [`butteraugli_linear`] takes linear RGB f32 directly.
+//! - `butteraugli` / [`ButteraugliReference::new`] take gamma-encoded sRGB u8;
+//!   each channel is decoded with the sRGB EOTF to linear `[0.0, 1.0]`.
+//! - `butteraugli_linear` / [`ButteraugliReference::new_linear`] /
+//!   [`ButteraugliReference::new_linear_planar`] take linear RGB f32 directly.
 //!
 //! In both cases linear `1.0` is then scaled to
 //! [`ButteraugliParams::intensity_target`] nits (default `80.0`, the SDR
@@ -63,12 +80,22 @@
 //!
 //! - **`rayon`** *(default)*: multi-threaded blur and Malta passes
 //! - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it)
+//! - **`imgref`** *(default)*: `imgref` + `rgb` typed wrappers (`butteraugli`,
+//!   `butteraugli_linear`, `butteraugli_strip`, `from_srgb`, `compare_srgb`,
+//!   `*_imgref`, `ButteraugliResult::diffmap`, and root `Img`/`ImgRef`/`ImgVec`/`RGB`/`RGB8`
+//!   re-exports); disable via `default-features = false` to drop `imgref` and `rgb`
 //! - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution — faster on
 //!   non-AVX-512 hardware but NOT score-parity with libjxl; off by default
 //! - **`linear-planes`**: the `linear_planes` module — a small, documented,
 //!   supported API for callers holding planar linear-light `f32` planes
 //!   (typed strided inputs, a reference builder for repeated scoring,
 //!   explicit resolution/strip modes, max-norm + 3-norm + optional diffmap)
+//! - **`jxl-xyb`**: fast analytic bridge from standard ISO/IEC 18181-1 XYB
+//!   (default opsin matrix/bias only, libjxl `opsin_params.h` constants, no CMS);
+//!   not bit-identical to `XYB -> linear -> butteraugli` (within `2e-4` score/pnorm,
+//!   `2e-3` diffmap); refuses custom opsin, quantized encoder XYB, and `LibjxlExact`
+//! - **`zenpsy`**: `zenpsy-api` 0.1 adapter (`ButteraugliMetric`, `PreparedButteraugli`,
+//!   `ButteraugliRegion`) over `zenpixels` 0.6 frames
 //!
 //! ## References
 //!
@@ -178,10 +205,12 @@ pub mod jxl_xyb;
 pub mod linear_planes;
 
 mod strip;
+pub use strip::{ButteraugliStripConfig, HALO_ROWS_DEFAULT, MIN_STRIP_HEIGHT};
+#[cfg(feature = "imgref")]
 pub use strip::{
-    ButteraugliStripConfig, HALO_ROWS_DEFAULT, MIN_STRIP_HEIGHT, butteraugli_linear_strip,
-    butteraugli_linear_strip_with_config, butteraugli_linear_strip_with_stop, butteraugli_strip,
-    butteraugli_strip_with_config, butteraugli_strip_with_stop,
+    butteraugli_linear_strip, butteraugli_linear_strip_with_config,
+    butteraugli_linear_strip_with_stop, butteraugli_strip, butteraugli_strip_with_config,
+    butteraugli_strip_with_stop,
 };
 
 pub(crate) mod psycho;
@@ -198,13 +227,15 @@ pub mod __bench {
     pub use crate::malta::malta_diff_map;
 }
 
-// Re-export imgref and rgb types for convenience
+// Re-export imgref and rgb types for convenience (optional, default-on `imgref` feature)
+#[cfg(feature = "imgref")]
 pub use imgref::{Img, ImgRef, ImgVec};
+#[cfg(feature = "imgref")]
 pub use rgb::{RGB, RGB8};
 
 /// Re-export of the [`enough`] cooperative-cancellation crate, so callers of
-/// the `*_with_stop` entry points (e.g. [`butteraugli_with_stop`]) can name
-/// [`enough::Stop`] / [`enough::Unstoppable`] / [`enough::StopReason`]
+/// the `*_with_stop` entry points (e.g. [`ButteraugliReference::compare_with_stop`])
+/// can name [`enough::Stop`] / [`enough::Unstoppable`] / [`enough::StopReason`]
 /// without taking a direct dependency.
 pub use enough;
 
@@ -213,6 +244,7 @@ pub use enough;
 /// without repeating the edge sample. Identity for `i < n`, so the
 /// original samples land at `[0, n)` after padding; `n <= 1` collapses
 /// to 0 (a single row/column replicates).
+#[cfg(feature = "imgref")]
 #[inline]
 fn reflect_index(i: usize, n: usize) -> usize {
     if n <= 1 {
@@ -232,6 +264,7 @@ fn reflect_index(i: usize, n: usize) -> usize {
 /// on both axes (the caller scores the borrow directly) or is empty. The
 /// original pixels occupy the top-left `w × h` region of the result, so
 /// a diffmap computed on the padded image can be cropped back before scoring.
+#[cfg(feature = "imgref")]
 fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -258,9 +291,9 @@ fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> 
 pub enum ButteraugliError {
     /// Image (or strip height) is below the supported minimum.
     ///
-    /// [`butteraugli`] / [`butteraugli_linear`] return this only for empty
-    /// (zero-dimension) inputs — sub-8px images are reflect-padded and
-    /// scored. The strip API ([`butteraugli_strip`] and the
+    /// `butteraugli` / `butteraugli_linear` (with the `imgref` feature) return
+    /// this only for empty (zero-dimension) inputs — sub-8px images are
+    /// reflect-padded and scored. The strip API (`butteraugli_strip` and the
     /// `ButteraugliReference::compare_*strip*` methods) returns it for
     /// images smaller than 8×8 and for `strip_height <`
     /// [`MIN_STRIP_HEIGHT`] (reported as `width = strip_height`,
@@ -324,7 +357,7 @@ pub enum ButteraugliError {
     NonFiniteResult,
     /// The computation was cooperatively cancelled via the
     /// [`enough::Stop`] token passed to a `*_with_stop` entry point
-    /// (e.g. [`butteraugli_with_stop`]). Carries the
+    /// (e.g. [`ButteraugliReference::compare_with_stop`]). Carries the
     /// [`enough::StopReason`] (cancelled vs. timed out).
     Cancelled(enough::StopReason),
 }
@@ -494,8 +527,10 @@ impl ButteraugliParams {
 
     /// Sets whether to compute the per-pixel difference map.
     ///
-    /// When `true`, the result will include an `ImgVec<f32>` difference map.
-    /// When `false` (default), the diffmap field will be `None`, which is faster.
+    /// When `true`, the result includes a per-pixel difference map accessible
+    /// via [`ButteraugliResult::diffmap_data`] / [`ButteraugliResult::into_diffmap_vec`]
+    /// (and `ButteraugliResult::diffmap` when the default-on `imgref` feature
+    /// is enabled). When `false` (default), no diffmap is returned, which is faster.
     #[must_use]
     pub fn with_compute_diffmap(mut self, compute_diffmap: bool) -> Self {
         self.compute_diffmap = compute_diffmap;
@@ -625,6 +660,7 @@ pub(crate) fn check_finite_f32(
 }
 
 /// Check that all pixels in an `ImgRef<RGB<f32>>` are finite.
+#[cfg(feature = "imgref")]
 fn check_finite_rgb_imgref(img: ImgRef<RGB<f32>>) -> Result<(), ButteraugliError> {
     for row in img.rows() {
         for px in row {
@@ -690,10 +726,107 @@ pub struct ButteraugliResult {
     /// diffmap (which is freed before return when `compute_diffmap` is false).
     pub pnorm_3: f64,
     /// Per-pixel difference map (only present if `compute_diffmap` was true).
+    ///
+    /// Available when the default-on `imgref` feature is enabled. Without
+    /// `imgref`, use [`Self::diffmap_data`], [`Self::diffmap_dimensions`], or
+    /// [`Self::into_diffmap_vec`] (available in all feature configurations).
+    #[cfg(feature = "imgref")]
     pub diffmap: Option<ImgVec<f32>>,
+    #[cfg(not(feature = "imgref"))]
+    diffmap_buf: Option<(Vec<f32>, usize, usize)>,
 }
 
 impl ButteraugliResult {
+    pub(crate) fn from_parts(
+        score: f64,
+        pnorm_3: f64,
+        diffmap: Option<(Vec<f32>, usize, usize)>,
+    ) -> Self {
+        #[cfg(feature = "imgref")]
+        {
+            Self {
+                score,
+                pnorm_3,
+                diffmap: diffmap.map(|(buf, w, h)| ImgVec::new(buf, w, h)),
+            }
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            Self {
+                score,
+                pnorm_3,
+                diffmap_buf: diffmap,
+            }
+        }
+    }
+
+    pub(crate) fn from_image(score: f64, pnorm_3: f64, diffmap: Option<image::ImageF>) -> Self {
+        Self::from_parts(
+            score,
+            pnorm_3,
+            diffmap.map(|dm| {
+                let (w, h) = (dm.width(), dm.height());
+                (dm.into_packed_vec(), w, h)
+            }),
+        )
+    }
+
+    pub(crate) fn score_only(score: f64, pnorm_3: f64) -> Self {
+        Self::from_parts(score, pnorm_3, None)
+    }
+
+    #[cfg(all(feature = "linear-planes", not(feature = "imgref")))]
+    pub(crate) fn into_diffmap_parts(self) -> Option<(Vec<f32>, usize, usize)> {
+        self.diffmap_buf
+    }
+
+    /// Tightly packed row-major per-pixel difference map (`width * height`
+    /// elements), if `compute_diffmap` was enabled.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn diffmap_data(&self) -> Option<&[f32]> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.as_ref().map(|dm| dm.buf().as_slice())
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.as_ref().map(|(buf, _, _)| buf.as_slice())
+        }
+    }
+
+    /// Dimensions `(width, height)` of the difference map, if present.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn diffmap_dimensions(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.as_ref().map(|dm| (dm.width(), dm.height()))
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.as_ref().map(|&(_, w, h)| (w, h))
+        }
+    }
+
+    /// Consumes the result and returns the tightly packed row-major difference
+    /// map buffer (`width * height` elements), if present.
+    ///
+    /// Available regardless of whether the `imgref` feature is enabled.
+    #[must_use]
+    pub fn into_diffmap_vec(self) -> Option<Vec<f32>> {
+        #[cfg(feature = "imgref")]
+        {
+            self.diffmap.map(Img::into_buf)
+        }
+        #[cfg(not(feature = "imgref"))]
+        {
+            self.diffmap_buf.map(|(buf, _, _)| buf)
+        }
+    }
+
     /// libjxl-style p-norm of the diffmap (average of three p-norms at
     /// `p`, `2p`, `4p`, matching `lib/extras/metrics.cc:ComputeDistanceP`).
     ///
@@ -705,10 +838,11 @@ impl ButteraugliResult {
         if (p - 3.0).abs() < 1e-6 {
             return Some(self.pnorm_3);
         }
-        let dm = self.diffmap.as_ref()?;
-        // ImgVec built via our diff path is always contiguous (stride == width).
-        debug_assert_eq!(dm.buf().len(), dm.width() * dm.height());
-        Some(pnorm_slice(dm.buf(), p))
+        let dm = self.diffmap_data()?;
+        let (w, h) = self.diffmap_dimensions()?;
+        // Diffmap built via our diff path is always contiguous (stride == width).
+        debug_assert_eq!(dm.len(), w * h);
+        Some(pnorm_slice(dm, p))
     }
 
     /// Max-norm of the diffmap — the same value as [`Self::score`], named
@@ -756,6 +890,7 @@ impl ButteraugliResult {
 /// println!("Score: {}", result.score);
 /// # Ok::<(), butteraugli::ButteraugliError>(())
 /// ```
+#[cfg(feature = "imgref")]
 pub fn butteraugli(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -786,6 +921,7 @@ pub fn butteraugli(
 /// - Image dimensions don't match
 /// - Either dimension is zero
 /// - `stop` signals cancellation ([`ButteraugliError::Cancelled`])
+#[cfg(feature = "imgref")]
 pub fn butteraugli_with_stop(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -875,6 +1011,7 @@ pub fn butteraugli_with_stop(
 /// - Image dimensions don't match
 /// - Either dimension is zero
 /// - Any input pixel is NaN or infinite
+#[cfg(feature = "imgref")]
 pub fn butteraugli_linear(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -906,6 +1043,7 @@ pub fn butteraugli_linear(
 /// - Either dimension is zero
 /// - Any input pixel is NaN or infinite
 /// - `stop` signals cancellation ([`ButteraugliError::Cancelled`])
+#[cfg(feature = "imgref")]
 pub fn butteraugli_linear_with_stop(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -969,7 +1107,7 @@ pub fn butteraugli_linear_with_stop(
 /// Converts sRGB u8 value to linear RGB f32.
 ///
 /// Apply this to each channel when converting sRGB images to linear RGB
-/// for use with [`butteraugli_linear`].
+/// for use with [`ButteraugliReference::new_linear`] or `butteraugli_linear`.
 #[must_use]
 pub fn srgb_to_linear(v: u8) -> f32 {
     opsin::srgb_to_linear(v)
@@ -979,6 +1117,7 @@ pub fn srgb_to_linear(v: u8) -> f32 {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_identical_images() {
         let width = 16;
@@ -1005,6 +1144,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_different_images() {
         let width = 16;
@@ -1025,6 +1165,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_dimension_mismatch() {
         let pixels1: Vec<RGB8> = vec![RGB8::new(0, 0, 0); 16 * 16];
@@ -1039,6 +1180,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_sub_8_reflect_pads_instead_of_rejecting() {
         // Sub-8px images are reflect(mirror)-padded up to the 8×8 floor
@@ -1078,6 +1220,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_compute_diffmap_flag() {
         let width = 16;
@@ -1103,6 +1246,7 @@ mod tests {
     // Parameter validation tests
     // ================================================================
 
+    #[cfg(feature = "imgref")]
     fn make_test_images() -> (ImgVec<RGB8>, ImgVec<RGB8>) {
         let width = 16;
         let height = 16;
@@ -1111,6 +1255,7 @@ mod tests {
         (img.clone(), img)
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_zero_hf_asymmetry_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1128,6 +1273,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_negative_hf_asymmetry_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1145,6 +1291,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_zero_intensity_target_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1162,6 +1309,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_nan_xmul_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1176,6 +1324,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_inf_hf_asymmetry_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1193,6 +1342,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_negative_xmul_returns_error() {
         let (img1, img2) = make_test_images();
@@ -1207,6 +1357,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_zero_xmul_is_valid() {
         // xmul=0 is allowed (silences X channel, not a bug)
@@ -1216,6 +1367,7 @@ mod tests {
         assert!(result.is_ok(), "xmul=0.0 should be valid, got {result:?}");
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_nan_pixels_returns_non_finite_result() {
         let width = 16;
@@ -1237,6 +1389,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_inf_pixels_returns_non_finite_result() {
         let width = 16;
@@ -1322,6 +1475,7 @@ mod tests {
         assert!(ButteraugliParams::new().with_xmul(0.0).validate().is_ok());
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_validation_on_linear_api() {
         let width = 16;
@@ -1478,11 +1632,7 @@ mod tests {
 
     #[test]
     fn test_pnorm_method_returns_precomputed_for_p3_without_diffmap() {
-        let res = ButteraugliResult {
-            score: 0.5,
-            pnorm_3: 0.42,
-            diffmap: None,
-        };
+        let res = ButteraugliResult::score_only(0.5, 0.42);
         // p=3 is precomputed and always available, even without diffmap.
         assert_eq!(res.pnorm(3.0), Some(0.42));
         // Other p values still require the diffmap.
@@ -1492,12 +1642,7 @@ mod tests {
 
     #[test]
     fn test_pnorm_method_uses_diffmap_for_arbitrary_p() {
-        let dm = ImgVec::new(vec![2.0_f32; 16 * 16], 16, 16);
-        let res = ButteraugliResult {
-            score: 2.0,
-            pnorm_3: 99.0, // sentinel — should NOT be returned for p=4
-            diffmap: Some(dm),
-        };
+        let res = ButteraugliResult::from_parts(2.0, 99.0, Some((vec![2.0_f32; 16 * 16], 16, 16)));
         // p ≠ 3: must be computed from diffmap, not the sentinel.
         let got = res.pnorm(4.0).expect("diffmap is present");
         assert!((got - 2.0).abs() < 1e-9, "got {got}");
@@ -1507,15 +1652,12 @@ mod tests {
 
     #[test]
     fn test_max_norm_alias() {
-        let res = ButteraugliResult {
-            score: 1.234,
-            pnorm_3: 0.0,
-            diffmap: None,
-        };
+        let res = ButteraugliResult::score_only(1.234, 0.0);
         // Bit-exact equality: max_norm() is just a getter, must round-trip.
         assert_eq!(res.max_norm().to_bits(), 1.234_f64.to_bits());
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_pnorm_3_field_matches_slice_helper_on_diffmap() {
         // The precomputed pnorm_3 field must agree with reducing the returned
@@ -1546,6 +1688,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_pnorm_3_available_without_diffmap() {
         // The whole point of fused reduction: pnorm_3 is populated even when
@@ -1567,6 +1710,7 @@ mod tests {
         assert_eq!(result.pnorm(3.0), Some(result.pnorm_3));
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_pnorm_3_zero_for_identical_images() {
         let width = 16;
@@ -1612,6 +1756,7 @@ mod tests {
     /// The standalone `butteraugli` and `butteraugli_linear` entry points
     /// must reject these with `DimensionOverflow` instead of panicking on
     /// the multiplication or down-stream allocation.
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_butteraugli_rejects_dimension_overflow() {
         // u32::MAX-1 squared * 3 overflows usize on 64-bit. The buffer is
@@ -1631,6 +1776,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_butteraugli_linear_rejects_dimension_overflow() {
         let huge: usize = (u32::MAX - 1) as usize;
@@ -1644,7 +1790,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_pointer_width = "32")]
+    #[cfg(all(feature = "imgref", target_pointer_width = "32"))]
     #[test]
     fn test_thin_image_rejects_padded_dimension_overflow() {
         let width = usize::MAX / 8 + 1;
@@ -1666,47 +1812,69 @@ mod tests {
     #[test]
     fn test_finite_overflow_nan_is_rejected_not_swallowed_as_zero() {
         let (w, h) = (16, 16);
-        let mut a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
-        let mut b = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
-        a[8 * w + 8] = RGB::new(1e25, 0.0, 0.0);
-        b[8 * w + 8] = RGB::new(0.0, 1e25, 0.0);
-        let ia = Img::new(a.clone(), w, h);
-        let ib = Img::new(b.clone(), w, h);
+        let mut a = vec![[0.5f32, 0.5, 0.5]; w * h];
+        let mut b = vec![[0.5f32, 0.5, 0.5]; w * h];
+        a[8 * w + 8] = [1e25, 0.0, 0.0];
+        b[8 * w + 8] = [0.0, 1e25, 0.0];
 
+        #[cfg(feature = "imgref")]
+        {
+            let ia: ImgVec<_> =
+                Img::new(a.iter().map(|p| RGB::new(p[0], p[1], p[2])).collect(), w, h);
+            let ib: ImgVec<_> =
+                Img::new(b.iter().map(|p| RGB::new(p[0], p[1], p[2])).collect(), w, h);
+
+            for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+                for compute_diffmap in [false, true] {
+                    let params = ButteraugliParams::default()
+                        .with_numerics(numerics)
+                        .with_compute_diffmap(compute_diffmap);
+                    let err = butteraugli_linear(ia.as_ref(), ib.as_ref(), &params)
+                        .expect_err("internal overflow NaN must not return Ok(0.0)");
+                    assert!(
+                        matches!(err, ButteraugliError::NonFiniteResult),
+                        "{numerics:?} map={compute_diffmap}: got {err:?}"
+                    );
+                }
+            }
+
+            let strip_err = butteraugli_linear_strip(
+                ia.as_ref(),
+                ib.as_ref(),
+                &ButteraugliParams::default(),
+                8,
+            )
+            .expect_err("strip overflow NaN must be rejected");
+            assert!(matches!(strip_err, ButteraugliError::NonFiniteResult));
+        }
+
+        let a_flat: Vec<f32> = a.iter().flat_map(|p| *p).collect();
+        let b_flat: Vec<f32> = b.iter().flat_map(|p| *p).collect();
         for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
             for compute_diffmap in [false, true] {
                 let params = ButteraugliParams::default()
                     .with_numerics(numerics)
                     .with_compute_diffmap(compute_diffmap);
-                let err = butteraugli_linear(ia.as_ref(), ib.as_ref(), &params)
-                    .expect_err("internal overflow NaN must not return Ok(0.0)");
-                assert!(
-                    matches!(err, ButteraugliError::NonFiniteResult),
-                    "{numerics:?} map={compute_diffmap}: got {err:?}"
-                );
+                let bref = ButteraugliReference::new_linear(&a_flat, w, h, params).unwrap();
+                assert!(matches!(
+                    bref.compare_linear(&b_flat),
+                    Err(ButteraugliError::NonFiniteResult)
+                ));
             }
         }
-
-        let strip_err =
-            butteraugli_linear_strip(ia.as_ref(), ib.as_ref(), &ButteraugliParams::default(), 8)
-                .expect_err("strip overflow NaN must be rejected");
-        assert!(matches!(strip_err, ButteraugliError::NonFiniteResult));
-
-        let a_flat: Vec<f32> = a.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-        let b_flat: Vec<f32> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
         let bref =
             ButteraugliReference::new_linear(&a_flat, w, h, ButteraugliParams::default()).unwrap();
         assert!(matches!(
-            bref.compare_linear(&b_flat),
+            bref.compare_linear_strip(&b_flat, 8),
             Err(ButteraugliError::NonFiniteResult)
         ));
 
-        let r1: Vec<f32> = a.iter().map(|p| p.r).collect();
-        let g1: Vec<f32> = a.iter().map(|p| p.g).collect();
-        let b1: Vec<f32> = a.iter().map(|p| p.b).collect();
-        let r2: Vec<f32> = b.iter().map(|p| p.r).collect();
-        let g2: Vec<f32> = b.iter().map(|p| p.g).collect();
-        let b2: Vec<f32> = b.iter().map(|p| p.b).collect();
+        let r1: Vec<f32> = a.iter().map(|p| p[0]).collect();
+        let g1: Vec<f32> = a.iter().map(|p| p[1]).collect();
+        let b1: Vec<f32> = a.iter().map(|p| p[2]).collect();
+        let r2: Vec<f32> = b.iter().map(|p| p[0]).collect();
+        let g2: Vec<f32> = b.iter().map(|p| p[1]).collect();
+        let b2: Vec<f32> = b.iter().map(|p| p[2]).collect();
         let pref = ButteraugliReference::new_linear_planar(
             &r1,
             &g1,

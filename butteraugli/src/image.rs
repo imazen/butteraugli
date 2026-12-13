@@ -3,9 +3,109 @@
 //! These types provide efficient storage for floating-point image data
 //! with row-stride support for cache-friendly access patterns.
 
+#[cfg(feature = "imgref")]
 use imgref::ImgVec;
 use std::ops::{Index, IndexMut};
 use std::sync::{Mutex, PoisonError};
+
+/// Crate-internal borrowed 2D strided view over a slice of elements.
+///
+/// Used throughout crate internals so non-gated code has zero dependency on
+/// `imgref` or `rgb`.
+#[derive(Debug)]
+pub(crate) struct PlaneView<'a, T = f32> {
+    buf: &'a [T],
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+impl<T> Clone for PlaneView<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for PlaneView<'_, T> {}
+
+impl<'a, T> PlaneView<'a, T> {
+    /// Tightly packed view (`stride == width`).
+    #[inline]
+    pub(crate) fn new(buf: &'a [T], width: usize, height: usize) -> Self {
+        Self::new_stride(buf, width, height, width)
+    }
+
+    /// Strided view (`stride >= width`); trailing padding after the final row
+    /// is optional (`buf.len() >= (height - 1) * stride + width`).
+    #[inline]
+    pub(crate) fn new_stride(buf: &'a [T], width: usize, height: usize, stride: usize) -> Self {
+        if width > 0 && height > 0 {
+            assert!(
+                stride >= width,
+                "PlaneView stride ({stride}) < width ({width})"
+            );
+            let needed = (height - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(width))
+                .expect("PlaneView dimensions overflow");
+            assert!(
+                buf.len() >= needed,
+                "PlaneView buffer too short: {} < {needed}",
+                buf.len()
+            );
+        }
+        Self {
+            buf,
+            width,
+            height,
+            stride,
+        }
+    }
+
+    #[cfg(feature = "imgref")]
+    #[inline]
+    pub(crate) fn from_imgref(img: imgref::ImgRef<'a, T>) -> Self {
+        Self::new_stride(img.buf(), img.width(), img.height(), img.stride())
+    }
+
+    #[cfg(feature = "imgref")]
+    #[inline]
+    pub(crate) fn into_imgref(self) -> imgref::ImgRef<'a, T> {
+        imgref::ImgRef::new_stride(self.buf, self.width, self.height, self.stride)
+    }
+
+    #[inline]
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    pub(crate) fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub(crate) fn buf(&self) -> &'a [T] {
+        self.buf
+    }
+
+    #[inline]
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &'a [T]> + 'a {
+        let width = self.width;
+        let stride = self.stride;
+        let buf = self.buf;
+        (0..self.height).map(move |y| {
+            let start = y * stride;
+            &buf[start..start + width]
+        })
+    }
+}
 
 /// Row stride used by owned image planes.
 ///
@@ -641,14 +741,15 @@ impl ImageF {
         self.data.fill(value);
     }
 
-    /// Converts this image to an `ImgVec<f32>` for return to users.
+    /// Converts this image into a tightly packed row-major `Vec<f32>`
+    /// (`width * height` elements).
     ///
-    /// If the image has padding (stride > width), the data is copied
-    /// to remove the padding. Otherwise, ownership is transferred directly.
+    /// If the image has padding (`stride > width`), the data is copied to
+    /// remove the padding. Otherwise, ownership is transferred directly.
     #[must_use]
-    pub(crate) fn into_imgvec(self) -> ImgVec<f32> {
+    pub(crate) fn into_packed_vec(self) -> Vec<f32> {
         if self.stride == self.width {
-            ImgVec::new(self.data.into_vec(), self.width, self.height)
+            self.data.into_vec()
         } else {
             // Copy to remove padding
             let mut out = Vec::with_capacity(self.width * self.height);
@@ -656,8 +757,19 @@ impl ImageF {
                 let start = y * self.stride;
                 out.extend_from_slice(&self.data[start..start + self.width]);
             }
-            ImgVec::new(out, self.width, self.height)
+            out
         }
+    }
+
+    /// Converts this image to an `ImgVec<f32>` for return to users.
+    ///
+    /// If the image has padding (stride > width), the data is copied
+    /// to remove the padding. Otherwise, ownership is transferred directly.
+    #[cfg(feature = "imgref")]
+    #[must_use]
+    pub(crate) fn into_imgvec(self) -> ImgVec<f32> {
+        let (width, height) = (self.width, self.height);
+        ImgVec::new(self.into_packed_vec(), width, height)
     }
 }
 

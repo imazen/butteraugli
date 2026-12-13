@@ -5,13 +5,15 @@
 //! outermost per-scale / per-strip boundary, *before* doing any per-pixel work.
 //! An [`enough::Unstoppable`] token must leave the result untouched (`Ok`).
 
+use butteraugli::{ButteraugliError, ButteraugliParams, ButteraugliReference};
+#[cfg(feature = "imgref")]
 use butteraugli::{
-    ButteraugliError, ButteraugliParams, ButteraugliReference, Img, RGB, RGB8,
-    butteraugli_linear_strip_with_stop, butteraugli_linear_with_stop, butteraugli_strip_with_stop,
-    butteraugli_with_stop,
+    Img, RGB, RGB8, butteraugli_linear_strip_with_stop, butteraugli_linear_with_stop,
+    butteraugli_strip_with_stop, butteraugli_with_stop,
 };
 
 /// Small deterministic sRGB test image (≥8×8 so the strip API accepts it).
+#[cfg(feature = "imgref")]
 fn srgb_image(width: usize, height: usize, seed: usize) -> Img<Vec<RGB8>> {
     let pixels: Vec<RGB8> = (0..width * height)
         .map(|i| {
@@ -43,6 +45,7 @@ fn srgb_bytes(width: usize, height: usize, seed: usize) -> Vec<u8> {
 
 /// Same content as [`srgb_image`] but as linear-RGB f32 (cheap stand-in — the
 /// cancellation check fires before any opsin/scaling work runs).
+#[cfg(feature = "imgref")]
 fn linear_image(width: usize, height: usize, seed: usize) -> Img<Vec<RGB<f32>>> {
     let pixels: Vec<RGB<f32>> = (0..width * height)
         .map(|i| {
@@ -57,6 +60,7 @@ fn linear_image(width: usize, height: usize, seed: usize) -> Img<Vec<RGB<f32>>> 
     Img::new(pixels, width, height)
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_with_stop_cancelled() {
     let a = srgb_image(16, 16, 0);
@@ -76,6 +80,7 @@ fn butteraugli_with_stop_cancelled() {
     );
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_with_stop_unstoppable_ok() {
     let a = srgb_image(16, 16, 0);
@@ -94,6 +99,7 @@ fn butteraugli_with_stop_unstoppable_ok() {
     );
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_with_stop_unstoppable_matches_butteraugli() {
     // The Unstoppable path must be byte-for-byte the plain `butteraugli`.
@@ -108,6 +114,7 @@ fn butteraugli_with_stop_unstoppable_matches_butteraugli() {
     assert_eq!(plain.score, stopped.score);
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_linear_with_stop_cancelled() {
     let a = linear_image(16, 16, 0);
@@ -127,6 +134,7 @@ fn butteraugli_linear_with_stop_cancelled() {
     );
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_linear_with_stop_unstoppable_ok() {
     let a = linear_image(16, 16, 0);
@@ -140,6 +148,7 @@ fn butteraugli_linear_with_stop_unstoppable_ok() {
     assert!(result.score.is_finite());
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_strip_with_stop_cancelled() {
     let a = srgb_image(32, 32, 0);
@@ -160,6 +169,7 @@ fn butteraugli_strip_with_stop_cancelled() {
     );
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_strip_with_stop_unstoppable_ok() {
     let a = srgb_image(32, 32, 0);
@@ -173,6 +183,7 @@ fn butteraugli_strip_with_stop_unstoppable_ok() {
     assert!(result.score.is_finite());
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_strip_with_stop_unstoppable_matches_plain_strip() {
     let a = srgb_image(32, 32, 0);
@@ -187,6 +198,7 @@ fn butteraugli_strip_with_stop_unstoppable_matches_plain_strip() {
     assert_eq!(plain.score, stopped.score);
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_linear_strip_with_stop_cancelled() {
     let a = linear_image(32, 32, 0);
@@ -207,6 +219,7 @@ fn butteraugli_linear_strip_with_stop_cancelled() {
     );
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_linear_strip_with_stop_unstoppable_ok() {
     let a = linear_image(32, 32, 0);
@@ -225,6 +238,7 @@ fn butteraugli_linear_strip_with_stop_unstoppable_ok() {
     assert!(result.score.is_finite());
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn butteraugli_linear_strip_with_stop_unstoppable_matches_plain_strip() {
     let a = linear_image(32, 32, 0);
@@ -402,42 +416,52 @@ fn reference_compare_linear_planar_with_stop_unstoppable_matches_plain() {
 #[test]
 fn precancelled_stop_bails_before_finiteness_scan() {
     let (w, h) = (16usize, 16usize);
-    let a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
-    let mut b = a.clone();
-    b[0].r = f32::NAN;
-    let ia = Img::new(a.clone(), w, h);
-    let ib = Img::new(b.clone(), w, h);
+    let a_flat = vec![0.5f32; w * h * 3];
+    let mut b_flat = a_flat.clone();
+    b_flat[0] = f32::NAN;
     let params = ButteraugliParams::default();
     let stop = almost_enough::Stopper::cancelled();
 
-    assert!(matches!(
-        butteraugli_linear_with_stop(ia.as_ref(), ib.as_ref(), &params, &stop),
-        Err(ButteraugliError::Cancelled(_))
-    ));
-    assert!(matches!(
-        butteraugli_linear_strip_with_stop(ia.as_ref(), ib.as_ref(), &params, 8, &stop),
-        Err(ButteraugliError::Cancelled(_))
-    ));
+    #[cfg(feature = "imgref")]
+    {
+        let a = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        let mut b = a.clone();
+        b[0].r = f32::NAN;
+        let ia = Img::new(a, w, h);
+        let ib = Img::new(b, w, h);
+        assert!(matches!(
+            butteraugli_linear_with_stop(ia.as_ref(), ib.as_ref(), &params, &stop),
+            Err(ButteraugliError::Cancelled(_))
+        ));
+        assert!(matches!(
+            butteraugli_linear_strip_with_stop(ia.as_ref(), ib.as_ref(), &params, 8, &stop),
+            Err(ButteraugliError::Cancelled(_))
+        ));
+    }
 
-    let a_flat: Vec<f32> = a.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-    let b_flat: Vec<f32> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
     let bref = ButteraugliReference::new_linear(&a_flat, w, h, params.clone()).unwrap();
     assert!(matches!(
         bref.compare_linear_with_stop(&b_flat, &stop),
         Err(ButteraugliError::Cancelled(_))
     ));
     assert!(matches!(
-        bref.compare_linear_imgref_with_stop(ib.as_ref(), &stop),
-        Err(ButteraugliError::Cancelled(_))
-    ));
-    assert!(matches!(
         bref.compare_linear_strip_with_stop(&b_flat, 8, &stop),
         Err(ButteraugliError::Cancelled(_))
     ));
-    assert!(matches!(
-        bref.compare_strip_linear_imgref_with_stop(ib.as_ref(), 8, &stop),
-        Err(ButteraugliError::Cancelled(_))
-    ));
+    #[cfg(feature = "imgref")]
+    {
+        let mut b = vec![RGB::new(0.5f32, 0.5, 0.5); w * h];
+        b[0].r = f32::NAN;
+        let ib = Img::new(b, w, h);
+        assert!(matches!(
+            bref.compare_linear_imgref_with_stop(ib.as_ref(), &stop),
+            Err(ButteraugliError::Cancelled(_))
+        ));
+        assert!(matches!(
+            bref.compare_strip_linear_imgref_with_stop(ib.as_ref(), 8, &stop),
+            Err(ButteraugliError::Cancelled(_))
+        ));
+    }
 
     let plane = vec![0.5f32; w * h];
     let mut bad_plane = plane.clone();

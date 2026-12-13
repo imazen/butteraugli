@@ -9,9 +9,11 @@
 //! 3. Includes dynamic sensitivity based on blurred image
 
 use crate::blur::{blur_mirrored_5x5_stop, compute_separable5_weights};
-use crate::image::{BufferPool, Image3F};
+use crate::image::{BufferPool, Image3F, PlaneView};
 use enough::Stop;
+#[cfg(feature = "imgref")]
 use imgref::ImgRef;
+#[cfg(feature = "imgref")]
 use rgb::{RGB, RGB8};
 
 // ============================================================================
@@ -518,7 +520,7 @@ pub(crate) fn linear_planar_to_xyb_butteraugli_stop(
     assert!(g.len() >= stride * height);
     assert!(b.len() >= stride * height);
     linear_planes_to_xyb_butteraugli_stop(
-        [r, g, b].map(|p| imgref::Img::new_stride(p, width, height, stride)),
+        [r, g, b].map(|p| PlaneView::new_stride(p, width, height, stride)),
         intensity_target,
         pool,
         stop,
@@ -526,7 +528,7 @@ pub(crate) fn linear_planar_to_xyb_butteraugli_stop(
 }
 
 pub(crate) fn linear_planes_to_xyb_butteraugli_stop(
-    planes: [imgref::ImgRef<'_, f32>; 3],
+    planes: [PlaneView<'_, f32>; 3],
     intensity_target: f32,
     pool: &BufferPool,
     stop: &dyn Stop,
@@ -540,7 +542,7 @@ pub(crate) fn linear_planes_to_xyb_butteraugli_stop(
 }
 
 pub(crate) fn linear_planes_to_xyb_butteraugli_with_pulse(
-    planes: [imgref::ImgRef<'_, f32>; 3],
+    planes: [PlaneView<'_, f32>; 3],
     intensity_target: f32,
     pool: &BufferPool,
     pulse: &dyn how_far::Pulse,
@@ -587,6 +589,7 @@ pub(crate) fn linear_planes_to_xyb_butteraugli_with_pulse(
 /// # Returns
 /// XYB image (3 planes)
 // Used by cpp-parity tests (excluded from published crate)
+#[cfg(feature = "imgref")]
 #[allow(dead_code)]
 pub(crate) fn imgref_srgb_to_xyb(
     img: ImgRef<RGB8>,
@@ -632,6 +635,7 @@ pub(crate) fn imgref_srgb_to_xyb(
 /// # Returns
 /// XYB image (3 planes)
 // Used by cpp-parity tests (excluded from published crate)
+#[cfg(feature = "imgref")]
 #[allow(dead_code)]
 pub(crate) fn imgref_linear_to_xyb(
     img: ImgRef<RGB<f32>>,

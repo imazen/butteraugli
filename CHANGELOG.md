@@ -44,22 +44,81 @@ breaks.
   `compare_linear_planes_with*`, region lending) still produce maps.
   `compare_jxl_xyb` also observes the flag when returning results and uses
   an internal working map in either mode.
+- **`imgref` and `rgb` are now optional, gated behind a default-on `imgref`
+  feature.** Crate internals moved to crate-owned strided views so non-gated
+  code has zero dependency on `imgref` or `rgb`. Every public item naming
+  `ImgRef`/`ImgVec`/`Img`/`RGB`/`RGB8` (`butteraugli`, `butteraugli_linear`,
+  `butteraugli_strip`, `butteraugli_linear_strip` + `*_with_stop`/`*_with_config`,
+  `ButteraugliReference::{from_srgb, from_linear, compare_srgb*,
+  compare_linear_imgref*, compare_strip_srgb*, compare_strip_linear_imgref*,
+  new_linear_planes*, compare_linear_planes_with*,
+  compare_region_linear_planes_with*}`, `ButteraugliResult::diffmap`,
+  `linear_planes::Scores::diffmap`, and root `Img`/`ImgRef`/`ImgVec`/`RGB`/`RGB8`
+  re-exports) is now behind `#[cfg(feature = "imgref")]`. Callers using default
+  features are unaffected. **Fix (for `default-features = false` callers only):**
+  add `"imgref"` to your feature list if you use the `ImgRef`/`RGB` APIs, or
+  switch to the unconditional slice+stride `ButteraugliReference` API
+  (`new`, `compare`, `new_linear`, `compare_linear`, `new_linear_planar`,
+  `compare_linear_planar*`, `compare_*strip*`), `linear-planes`, `jxl-xyb`, or
+  `zenpsy`, and read diffmaps via the new unconditional `diffmap_data()`,
+  `diffmap_dimensions()`, or `into_diffmap_vec()` accessors.
 - **`consts::XYB_OPSIN_ABSORBANCE_MATRIX`, `consts::XYB_OPSIN_ABSORBANCE_BIAS`
   and `consts::XYB_NEG_OPSIN_ABSORBANCE_BIAS_CBRT` removed** — moot now that
   `internals` itself is gone; listed because 0.9.3 exposed them through it.
 
-`cargo semver-checks` against published 0.9.3 (0.52.0; run with the version
-temporarily treated as a minor bump, because a declared major bump makes the
-tool skip lint evaluation by design) reports exactly these breaks and nothing
-else: `feature_missing` on `unsafe-performance` and `internals`
-(`forbid-unsafe` never existed in a published release), `module_missing` on
-exactly the seven `internals` modules, `function_missing` on 27 functions,
-`pub_module_level_const_missing` on 48 consts and `struct_missing` on 7
-structs — every one of them inside those modules. **Zero breaks in the
-default public surface.** The `compute_diffmap` contract change is behavioural
-and invisible to semver-checks; it is listed above.
+`cargo semver-checks` 0.52.0 against published 0.9.3 (run with `--release-type
+minor`, because a declared major bump makes the tool skip lint evaluation by
+design):
+
+- `--default-features` (208 checks: 207 pass, 1 fail): only `feature_missing`
+  on `unsafe-performance` and `internals` (`forbid-unsafe` never existed in a
+  published release). **Zero breaks in the default public surface.**
+- `--only-explicit-features` (`default-features = false`, 208 checks: 204 pass,
+  4 fail): `feature_missing` (`unsafe-performance`, `internals`),
+  `function_missing` on the 6 `ImgRef` free functions published in 0.9.3
+  (`butteraugli`, `butteraugli_linear`, `butteraugli_strip*`,
+  `butteraugli_linear_strip*`), `inherent_method_missing` on the 6 `ImgRef`
+  `ButteraugliReference` methods (`from_srgb`, `from_linear`, `compare_srgb`,
+  `compare_linear_imgref`, `compare_strip_srgb`, `compare_strip_linear_imgref`),
+  and `struct_pub_field_missing` on `ButteraugliResult::diffmap` (plus the
+  `Img`/`ImgRef`/`ImgVec`/`RGB`/`RGB8` root re-exports, all now under the
+  default-on `imgref` feature).
+- `--all-features` (208 checks: 203 pass, 5 fail): `feature_missing`
+  (`unsafe-performance`, `internals`), `module_missing` on the 7 removed
+  `internals` modules, `function_missing` on 27 functions,
+  `pub_module_level_const_missing` on 48 consts, and `struct_missing` on 5
+  structs — every one of them inside those removed `internals` modules.
+
+The `compute_diffmap` contract change is behavioural and invisible to
+semver-checks; it is listed above.
 
 ### Added
+
+- Optional default-on **`imgref`** cargo feature (`dep:imgref`, `dep:rgb`):
+  `default-features = false` drops both `imgref` and `rgb` from the dependency
+  graph while keeping the full slice+stride `ButteraugliReference` API,
+  `linear-planes`, `jxl-xyb`, and `zenpsy` working.
+- Unconditional `diffmap_data()`, `diffmap_dimensions()`, and
+  `into_diffmap_vec()` accessors on `ButteraugliResult` and
+  `linear_planes::Scores` (available in all feature configurations;
+  `ButteraugliResult::pnorm(p)` also works without `imgref`).
+- Compilable `zenpixels-convert` (`cms-lcms`) colour-management example
+  (`butteraugli/examples/zenpixels_cms.rs`, `ButteraugliMetric` doctest, and
+  README section; `zenpixels-convert` is a dev-dependency only — zero new
+  runtime dependencies) showing explicit refusal of untagged/unknown colour
+  spaces and CMS conversion of Display P3 ICC `RGBA16` frames to linear BT.709
+  `RGBF32` before calling the `zenpsy` adapter.
+- Clarified `jxl-xyb` docs (`Cargo.toml`, module doc, `README.md`): explicitly
+  documented as a fast analytic bridge from standard ISO/IEC 18181-1 XYB
+  (default opsin matrix/bias only, libjxl `opsin_params.h` constants, no CMS),
+  not bit-identical to `XYB -> linear RGB -> butteraugli` (within `2e-4`
+  score/pnorm, `2e-3` diffmap per its test), refusing custom opsin matrices,
+  quantized/scaled encoder XYB, and `Numerics::LibjxlExact`.
+- CI: added `--no-default-features` and
+  `--no-default-features --features rayon,zenpsy,jxl-xyb,linear-planes`
+  feature-matrix lanes (clippy, tests, doctests, rustdoc `-D warnings`, and
+  building/running `examples/zenpixels_cms`), plus `--no-default-features`
+  WASM and MSRV checks.
 
 - Pulse-aware planar reference preparation, full-frame lending and parent-cache
   regions report exact active-scale channel-row progress through `how-far`;

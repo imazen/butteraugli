@@ -1,18 +1,30 @@
-use butteraugli::{ButteraugliParams, Img, Numerics, RGB8, butteraugli};
+use butteraugli::{ButteraugliParams, ButteraugliReference, Numerics};
+#[cfg(feature = "imgref")]
+use butteraugli::{Img, RGB8, butteraugli};
 static DISPATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn pair(w: usize, h: usize) -> (Vec<RGB8>, Vec<RGB8>) {
-    let a: Vec<_> = (0..w * h)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            let c = |c: usize| ((x * 13 + y * 17 + c * 71 + (x * y) % 29) % 256) as u8;
-            RGB8::new(c(0), c(1), c(2))
-        })
-        .collect();
-    let b = a
-        .iter()
-        .map(|p| RGB8::new(p.r / 8 * 8, p.g / 8 * 8, p.b / 8 * 8))
-        .collect();
+
+fn pair_bytes(w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut a = Vec::with_capacity(w * h * 3);
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        let c = |c: usize| ((x * 13 + y * 17 + c * 71 + (x * y) % 29) % 256) as u8;
+        a.extend_from_slice(&[c(0), c(1), c(2)]);
+    }
+    let b = a.iter().map(|&v| v / 8 * 8).collect();
     (a, b)
+}
+
+#[cfg(feature = "imgref")]
+fn pair(w: usize, h: usize) -> (Vec<RGB8>, Vec<RGB8>) {
+    let (a, b) = pair_bytes(w, h);
+    let to_rgb = |v: Vec<u8>| {
+        v.as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| RGB8::new(c[0], c[1], c[2]))
+            .collect()
+    };
+    (to_rgb(a), to_rgb(b))
 }
 fn exact_params() -> ButteraugliParams {
     ButteraugliParams::new()
@@ -22,10 +34,8 @@ fn exact_params() -> ButteraugliParams {
 
 fn map_bits(result: &butteraugli::ButteraugliResult) -> Vec<u32> {
     result
-        .diffmap
-        .as_ref()
+        .diffmap_data()
         .unwrap()
-        .buf()
         .iter()
         .map(|v| v.to_bits())
         .collect()
@@ -53,30 +63,39 @@ fn oracle_cases() -> impl Iterator<Item = (usize, usize, f64, f64)> {
 }
 
 fn compare_pair(w: usize, h: usize, params: &ButteraugliParams) -> butteraugli::ButteraugliResult {
-    let (a, b) = pair(w, h);
-    butteraugli(
-        Img::new(a, w, h).as_ref(),
-        Img::new(b, w, h).as_ref(),
-        params,
-    )
-    .unwrap()
+    #[cfg(feature = "imgref")]
+    {
+        let (a, b) = pair(w, h);
+        butteraugli(
+            Img::new(a, w, h).as_ref(),
+            Img::new(b, w, h).as_ref(),
+            params,
+        )
+        .unwrap()
+    }
+    #[cfg(not(feature = "imgref"))]
+    {
+        let (a, b) = pair_bytes(w, h);
+        ButteraugliReference::new(&a, w, h, params.clone())
+            .unwrap()
+            .compare(&b)
+            .unwrap()
+    }
 }
 
 #[test]
 fn exact_is_bit_identical_at_all_available_simd_tiers() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
     use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
-    for (w, h) in [(7, 9), (16, 16), (65, 49)] {
-        let (a, b) = pair(w, h);
+    #[cfg(feature = "imgref")]
+    let sizes = [(7, 9), (16, 16), (65, 49)];
+    #[cfg(not(feature = "imgref"))]
+    let sizes = [(16, 16), (65, 49)];
+    for (w, h) in sizes {
         let params = exact_params();
         let mut expected = None;
         let report = for_each_token_permutation(CompileTimePolicy::Fail, |perm| {
-            let r = butteraugli(
-                Img::new(a.as_slice(), w, h),
-                Img::new(b.as_slice(), w, h),
-                &params,
-            )
-            .unwrap();
+            let r = compare_pair(w, h, &params);
             let bits = (r.score.to_bits(), r.pnorm_3.to_bits(), map_bits(&r));
             // Frozen x86/scalar fingerprints also execute in cross-architecture CI.
             let (score, p3, map) = match (w, h) {
@@ -98,6 +117,7 @@ fn exact_is_bit_identical_at_all_available_simd_tiers() {
     }
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn sub_8_scores_reduce_over_the_cropped_diffmap() {
     use butteraugli::{ButteraugliResult, RGB, butteraugli_linear, srgb_to_linear};
@@ -209,6 +229,7 @@ fn exact_matches_pinned_cpp_oracle() {
     }
 }
 
+#[cfg(feature = "imgref")]
 #[test]
 fn exact_reference_and_strided_rgb_match_one_shot() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
@@ -245,23 +266,10 @@ fn exact_reference_and_strided_rgb_match_one_shot() {
 #[test]
 fn exact_strided_linear_and_planar_reference_agree() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
-    use butteraugli::{ButteraugliReference, RGB, butteraugli_linear};
     let (width, height, stride) = (33, 35, 38);
-    let (a, b) = pair(width, height);
-    let linear = |pixels: Vec<RGB8>| {
-        pixels
-            .into_iter()
-            .map(|p| {
-                RGB::new(
-                    f32::from(p.r) / 255.0,
-                    f32::from(p.g) / 255.0,
-                    f32::from(p.b) / 255.0,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let a = linear(a);
-    let b = linear(b);
+    let (a_bytes, b_bytes) = pair_bytes(width, height);
+    let a_flat: Vec<f32> = a_bytes.iter().map(|&v| f32::from(v) / 255.0).collect();
+    let b_flat: Vec<f32> = b_bytes.iter().map(|&v| f32::from(v) / 255.0).collect();
     let mut ap = [
         vec![0.0; stride * height],
         vec![0.0; stride * height],
@@ -270,31 +278,52 @@ fn exact_strided_linear_and_planar_reference_agree() {
     let mut bp = ap.clone();
     for y in 0..height {
         for x in 0..width {
-            let i = y * width + x;
+            let i = (y * width + x) * 3;
             let j = y * stride + x;
-            ap[0][j] = a[i].r;
-            ap[1][j] = a[i].g;
-            ap[2][j] = a[i].b;
-            bp[0][j] = b[i].r;
-            bp[1][j] = b[i].g;
-            bp[2][j] = b[i].b;
+            ap[0][j] = a_flat[i];
+            ap[1][j] = a_flat[i + 1];
+            ap[2][j] = a_flat[i + 2];
+            bp[0][j] = b_flat[i];
+            bp[1][j] = b_flat[i + 1];
+            bp[2][j] = b_flat[i + 2];
         }
     }
     let params = exact_params();
-    let r = butteraugli_linear(
-        Img::new(a, width, height).as_ref(),
-        Img::new(b, width, height).as_ref(),
-        &params,
-    )
-    .unwrap();
+    let lin_ref = ButteraugliReference::new_linear(&a_flat, width, height, params.clone()).unwrap();
+    let r = lin_ref.compare_linear(&b_flat).unwrap();
     let reference = ButteraugliReference::new_linear_planar(
-        &ap[0], &ap[1], &ap[2], width, height, stride, params,
+        &ap[0],
+        &ap[1],
+        &ap[2],
+        width,
+        height,
+        stride,
+        params.clone(),
     )
     .unwrap();
     let p = reference
         .compare_linear_planar(&bp[0], &bp[1], &bp[2], stride)
         .unwrap();
     assert_same(&r, &p);
+
+    #[cfg(feature = "imgref")]
+    {
+        use butteraugli::{RGB, butteraugli_linear};
+        let to_rgb = |v: &[f32]| -> Vec<RGB<f32>> {
+            v.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| RGB::new(c[0], c[1], c[2]))
+                .collect()
+        };
+        let free = butteraugli_linear(
+            Img::new(to_rgb(&a_flat), width, height).as_ref(),
+            Img::new(to_rgb(&b_flat), width, height).as_ref(),
+            &params,
+        )
+        .unwrap();
+        assert_same(&free, &p);
+    }
 }
 
 #[cfg(feature = "linear-planes")]
@@ -314,17 +343,28 @@ fn exact_planar_builder_forwards_numerics() {
 #[test]
 fn exact_strip_preserves_whole_image_pixels() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
-    use butteraugli::butteraugli_strip;
     let (width, height) = (65, 257);
-    let (a, b) = pair(width, height);
+    let (a, b) = pair_bytes(width, height);
     let params = exact_params();
-    let a = Img::new(a, width, height);
-    let b = Img::new(b, width, height);
-    let whole = butteraugli(a.as_ref(), b.as_ref(), &params).unwrap();
-    let strip = butteraugli_strip(a.as_ref(), b.as_ref(), &params, 64).unwrap();
+    let reference = ButteraugliReference::new(&a, width, height, params.clone()).unwrap();
+    let whole = reference.compare(&b).unwrap();
+    let strip = reference.compare_strip(&b, 64).unwrap();
     assert_eq!(whole.score.to_bits(), strip.score.to_bits());
     assert_eq!(map_bits(&whole), map_bits(&strip));
     assert!((whole.pnorm_3 - strip.pnorm_3).abs() < 1e-12);
+
+    #[cfg(feature = "imgref")]
+    {
+        use butteraugli::butteraugli_strip;
+        let (ai, bi) = pair(width, height);
+        let ai = Img::new(ai, width, height);
+        let bi = Img::new(bi, width, height);
+        let free_whole = butteraugli(ai.as_ref(), bi.as_ref(), &params).unwrap();
+        let free_strip = butteraugli_strip(ai.as_ref(), bi.as_ref(), &params, 64).unwrap();
+        assert_eq!(free_whole.score.to_bits(), free_strip.score.to_bits());
+        assert_eq!(map_bits(&free_whole), map_bits(&free_strip));
+        assert!((free_whole.pnorm_3 - free_strip.pnorm_3).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -355,48 +395,50 @@ fn assert_same(a: &butteraugli::ButteraugliResult, b: &butteraugli::ButteraugliR
 #[test]
 fn exact_all_srgb_reference_ingresses_agree() {
     let _dispatch_lock = DISPATCH_LOCK.lock().unwrap();
-    use butteraugli::ButteraugliReference;
     let (w, h) = (65, 257);
-    let (a, b) = pair(w, h);
-    let a = Img::new(a, w, h);
-    let b = Img::new(b, w, h);
-    let bytes = |img: &butteraugli::ImgVec<RGB8>| {
-        img.buf()
-            .iter()
-            .flat_map(|p| [p.r, p.g, p.b])
-            .collect::<Vec<_>>()
-    };
+    let (a_bytes, b_bytes) = pair_bytes(w, h);
     let params = exact_params();
-    let reference = ButteraugliReference::new(&bytes(&a), w, h, params.clone()).unwrap();
-    let from_srgb = ButteraugliReference::from_srgb(a.as_ref(), params).unwrap();
-    let expected = reference.compare(&bytes(&b)).unwrap();
-    for (candidate, identical) in [(&a, true), (&b, false)] {
+    let reference = ButteraugliReference::new(&a_bytes, w, h, params.clone()).unwrap();
+    let expected = reference.compare(&b_bytes).unwrap();
+    for (cand_bytes, identical) in [(&a_bytes, true), (&b_bytes, false)] {
         let expected = if identical {
-            reference.compare(&bytes(&a)).unwrap()
+            reference.compare(&a_bytes).unwrap()
         } else {
             expected.clone()
         };
-        assert_same(
-            &expected,
-            &from_srgb.compare_srgb(candidate.as_ref()).unwrap(),
-        );
-        assert_same(
-            &expected,
-            &reference.compare_srgb(candidate.as_ref()).unwrap(),
-        );
-        assert_same(
-            &expected,
-            &reference.compare_strip(&bytes(candidate), 64).unwrap(),
-        );
-        assert_same(
-            &expected,
-            &reference
-                .compare_strip_srgb(candidate.as_ref(), 64)
-                .unwrap(),
-        );
+        assert_same(&expected, &reference.compare_strip(cand_bytes, 64).unwrap());
         if identical {
             assert_eq!(expected.score, 0.0);
             assert_eq!(expected.pnorm_3, 0.0);
+        }
+    }
+
+    #[cfg(feature = "imgref")]
+    {
+        let (a, b) = pair(w, h);
+        let a = Img::new(a, w, h);
+        let b = Img::new(b, w, h);
+        let from_srgb = ButteraugliReference::from_srgb(a.as_ref(), params).unwrap();
+        for (candidate, identical) in [(&a, true), (&b, false)] {
+            let expected = if identical {
+                reference.compare(&a_bytes).unwrap()
+            } else {
+                expected.clone()
+            };
+            assert_same(
+                &expected,
+                &from_srgb.compare_srgb(candidate.as_ref()).unwrap(),
+            );
+            assert_same(
+                &expected,
+                &reference.compare_srgb(candidate.as_ref()).unwrap(),
+            );
+            assert_same(
+                &expected,
+                &reference
+                    .compare_strip_srgb(candidate.as_ref(), 64)
+                    .unwrap(),
+            );
         }
     }
 }

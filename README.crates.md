@@ -44,9 +44,12 @@ println!("butteraugli score: {:.4}", result.score); // < 1.0 good, > 2.0 visible
 ```
 
 `Img`, `ImgRef`, `ImgVec`, `RGB`, and `RGB8` are re-exported from the crate
-root, so you don't need to add `imgref` or `rgb` to your own `Cargo.toml`. If
-your decoder hands you a flat `Vec<u8>`, see
-[From a flat `Vec<u8>`](#from-a-flat-vecu8-of-rgb-bytes) below.
+root when the default-on `imgref` feature is enabled, so you don't need to add
+`imgref` or `rgb` to your own `Cargo.toml`. If your decoder hands you a flat
+`Vec<u8>`, see [From a flat `Vec<u8>`](#from-a-flat-vecu8-of-rgb-bytes) below;
+if you want zero `imgref`/`rgb` dependencies (`default-features = false`), use
+the slice+stride [`ButteraugliReference`](#repeated-comparisons-and-bounded-memory)
+API (or `linear-planes`, `jxl-xyb`, or `zenpsy`) directly.
 
 ## What is butteraugli?
 
@@ -101,14 +104,17 @@ butteraugli --help
 
 ### Input formats
 
-| Function | Input type | Color space | Use case |
-|----------|------------|-------------|----------|
-| `butteraugli` | `ImgRef<RGB8>` | sRGB (gamma-encoded) | Standard 8-bit images |
-| `butteraugli_linear` | `ImgRef<RGB<f32>>` | Linear RGB | HDR, 16-bit, float pipelines |
+| Function | Input type | Color space | Feature | Use case |
+|----------|------------|-------------|---------|----------|
+| `butteraugli` | `ImgRef<RGB8>` | sRGB (gamma-encoded) | `imgref` *(default)* | Standard 8-bit images |
+| `butteraugli_linear` | `ImgRef<RGB<f32>>` | Linear RGB | `imgref` *(default)* | HDR, 16-bit, float pipelines |
+| `ButteraugliReference::new` / `compare` | `&[u8]` | sRGB (gamma-encoded) | always | Flat RGB slices, `default-features = false` |
+| `ButteraugliReference::new_linear` / `new_linear_planar` | `&[f32]` | Linear RGB | always | Flat or strided planar f32, `default-features = false` |
 
-Both APIs support stride (padding). Images smaller than 8×8 (down to 1×1) are
-reflect (mirror)-padded up to butteraugli's 8×8 floor and scored; the diffmap is
-cropped back to the input size. The strip APIs below still require at least 8×8.
+The `ImgRef` one-shot APIs support stride (padding) and reflect (mirror)-pad
+images smaller than 8×8 (down to 1×1) up to butteraugli's 8×8 floor, cropping
+the diffmap back to the input size. `ButteraugliReference` and the strip APIs
+below require at least 8×8.
 
 If your pixels are **planar** linear-light `f32` (three separate R/G/B planes)
 rather than interleaved, see [Planar linear-light
@@ -186,11 +192,16 @@ convert to straight RGB first if your pipeline premultiplies.)
 let params = ButteraugliParams::default().with_compute_diffmap(true);
 let result = butteraugli(img1.as_ref(), img2.as_ref(), &params)?;
 
-if let Some(diffmap) = result.diffmap {
-    let max_diff = diffmap.buf().iter().fold(0.0f32, |a, &b| a.max(b));
+if let Some(diffmap) = result.diffmap_data() {
+    let max_diff = diffmap.iter().fold(0.0f32, |a, &b| a.max(b));
     println!("Maximum local difference: {:.4}", max_diff);
 }
 ```
+
+`result.diffmap_data()`, `result.diffmap_dimensions()`, and
+`result.into_diffmap_vec()` work in all feature configurations (including
+`default-features = false`). With the default-on `imgref` feature enabled,
+`result.diffmap` also exposes `Option<ImgVec<f32>>` directly.
 
 ### Aggregations
 
@@ -226,13 +237,13 @@ For comparing many distorted images against one reference, precompute the
 reference once with `ButteraugliReference`, then call a `compare` method per
 candidate — the reference-side XYB pyramid and masks are reused.
 
-| Build the reference | Compare a candidate |
-|---------------------|---------------------|
-| `new(&[u8], w, h, params)` (sRGB) | `compare(&[u8])` |
-| `new_linear(&[f32], w, h, params)` | `compare_linear(&[f32])` |
-| `new_linear_planar(r, g, b, w, h, stride, params)` | `compare_linear_planar(r, g, b, stride)` |
-| `from_srgb(ImgRef<RGB8>, params)` | `compare_srgb(ImgRef<RGB8>)` |
-| `from_linear(ImgRef<RGB<f32>>, params)` | `compare_linear_imgref(ImgRef<RGB<f32>>)` |
+| Build the reference | Compare a candidate | Feature |
+|---------------------|---------------------|---------|
+| `new(&[u8], w, h, params)` (sRGB) | `compare(&[u8])` | always |
+| `new_linear(&[f32], w, h, params)` | `compare_linear(&[f32])` | always |
+| `new_linear_planar(r, g, b, w, h, stride, params)` | `compare_linear_planar(r, g, b, stride)` | always |
+| `from_srgb(ImgRef<RGB8>, params)` | `compare_srgb(ImgRef<RGB8>)` | `imgref` *(default)* |
+| `from_linear(ImgRef<RGB<f32>>, params)` | `compare_linear_imgref(ImgRef<RGB<f32>>)` | `imgref` *(default)* |
 
 For the planar row, the `linear-planes` feature wraps the same code path in a
 typed builder that validates dimensions, stride and finiteness up front and
@@ -269,18 +280,19 @@ re-allocation on the next `compare`, no loss of the warm-reference speedup);
 strip comparison will follow (subsequent `compare_strip*` calls then return
 `InvalidParameter`).
 
-**Scoring a region against a cached parent.** `ButteraugliReference::compare_region_linear_planes_with` scores a candidate against zero-copy slices of the parent's cached frequency/mask planes. It requires an in-bounds region at least 8×8 and, for a multiresolution parent, an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent region calls do not use the parent scratch pool. Region filtering uses local boundaries, so results differ from fresh reference-crop preparation and from cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
+**Scoring a region against a cached parent.** With the default-on `imgref` feature, `ButteraugliReference::compare_region_linear_planes_with` scores a candidate against zero-copy slices of the parent's cached frequency/mask planes (also available without `imgref` via the `zenpsy` adapter's `PrepareRegion`). It requires an in-bounds region at least 8×8 and, for a multiresolution parent, an even `(x, y)` origin. Each caller owns a `ButteraugliScratch`; concurrent region calls do not use the parent scratch pool. Region filtering uses local boundaries, so results differ from fresh reference-crop preparation and from cropping a whole-frame diffmap. No crop pixels are retained or recomputed.
 
 **Strip mode for very large images.** The strip API bounds peak memory by walking
 the image in horizontal strips, at equivalent wall time:
 
-- One-shot: `butteraugli_strip` / `butteraugli_linear_strip` (plus
-  `*_with_config` and `*_with_stop` variants).
+- One-shot (`imgref` feature, default): `butteraugli_strip` /
+  `butteraugli_linear_strip` (plus `*_with_config` and `*_with_stop` variants).
 - Cached reference: `ButteraugliReference::compare_strip` /
-  `compare_linear_strip` / `compare_strip_srgb` / `compare_strip_linear_imgref`
-  (and their `*_with_config` / `*_with_stop` twins). These require a reference
-  built via `new` / `new_linear` / `from_srgb` / `from_linear` — the planar
-  constructor doesn't retain interleaved source.
+  `compare_linear_strip` (always available) and `compare_strip_srgb` /
+  `compare_strip_linear_imgref` (`imgref` feature), plus their `*_with_config` /
+  `*_with_stop` twins. These require a reference built via `new` / `new_linear` /
+  `from_srgb` / `from_linear` — the planar constructor doesn't retain interleaved
+  source.
 
 Strip scores match the full-image path to within `~1e-2` (the `strip_parity` test
 tolerance; the FIR finite support makes interior diffmaps bit-identical, so the
@@ -316,9 +328,12 @@ strip boundaries, and at row intervals inside image-processing kernels. Passing
 | `ButteraugliReference::compare_strip_srgb` | `compare_strip_srgb_with_stop` |
 | `ButteraugliReference::compare_strip_linear_imgref` | `compare_strip_linear_imgref_with_stop` |
 
-The non-`_with_stop` functions are exactly their `_with_stop` twin called with
-`enough::Unstoppable`, the no-op token — so there is no behavioral or perf
-difference between `butteraugli(a, b, &p)` and `butteraugli_with_stop(a, b, &p,
+The `ButteraugliReference::compare*` slice+stride methods work in all feature
+configurations (including `default-features = false`); the `butteraugli*` free
+functions and `*_srgb` / `*_imgref` methods require the default-on `imgref`
+feature. The non-`_with_stop` functions are exactly their `_with_stop` twin
+called with `enough::Unstoppable`, the no-op token — so there is no behavioral
+or perf difference between `butteraugli(a, b, &p)` and `butteraugli_with_stop(a, b, &p,
 &enough::Unstoppable)`. The [`enough`](https://crates.io/crates/enough) crate is
 re-exported as `butteraugli::enough`, so you can name `Stop` / `Unstoppable` /
 `StopReason` without adding it to your own `Cargo.toml`.
@@ -419,14 +434,16 @@ See [parity and performance](https://github.com/imazen/butteraugli/blob/main/ben
 
 ## Progress and cancellation
 
+With the default-on `imgref` feature,
 `ButteraugliReference::new_linear_planes_with_pulse`,
 `compare_linear_planes_with_pulse`, and
 `compare_region_linear_planes_with_pulse` accept `&dyn how_far::Pulse`.
 Each active full/half scale reports exact counts of ingested channel rows;
 these units describe input preparation rather than total kernel cost. Pass
 `how_far::NoPulse` when no progress or cancellation is needed. Existing
-stop-based entry points remain available, and the optional `zenpsy` adapter
-forwards each operation's pulse directly.
+stop-based entry points remain available in all feature configurations, and the
+optional `zenpsy` adapter forwards each operation's pulse directly (with or
+without `imgref`).
 
 ## Errors and result types
 
@@ -448,7 +465,10 @@ tokens above. New variants may be added in future releases — match with a `_ =
 | `max_norm()` | `f64` | Same value as `score`, named for unambiguous call sites. |
 | `pnorm_3` | `f64` | libjxl 3-norm aggregation (`butteraugli_main --pnorm`). Always populated. |
 | `pnorm(p)` | `f64 -> Option<f64>` | libjxl p-norm of the diffmap. `p == 3.0` reuses `pnorm_3` for free; other `p` returns `None` unless `compute_diffmap` was enabled. |
-| `diffmap` | `Option<ImgVec<f32>>` | Per-pixel difference map; `Some` only when `compute_diffmap` was set. |
+| `diffmap_data()` | `Option<&[f32]>` | Tightly packed row-major per-pixel difference map (`width * height`); available in all feature configs. |
+| `diffmap_dimensions()` | `Option<(usize, usize)>` | `(width, height)` of the difference map, if present; available in all feature configs. |
+| `into_diffmap_vec()` | `Option<Vec<f32>>` | Owned tightly packed difference map buffer; available in all feature configs. |
+| `diffmap` | `Option<ImgVec<f32>>` | Per-pixel difference map (`imgref` feature, default); `Some` only when `compute_diffmap` was set. |
 
 The struct is also `#[non_exhaustive]`; construct it only via the comparison
 functions, and read it by field/method.
@@ -457,21 +477,36 @@ functions, and read it by field/method.
 
 - **`rayon`** *(default)*: multi-threaded blur and Malta passes.
 - **`avx512`** *(default)*: AVX-512 runtime dispatch (used only when the CPU supports it).
+- **`imgref`** *(default)*: optional `imgref` + `rgb` typed wrappers (`butteraugli`,
+  `butteraugli_linear`, `butteraugli_strip`, `from_srgb`, `from_linear`,
+  `compare_srgb*`, `*_imgref`, `new_linear_planes*`, `compare*_linear_planes_with*`,
+  `ButteraugliResult::diffmap`, `linear_planes::Scores::diffmap`, and root
+  `Img`/`ImgRef`/`ImgVec`/`RGB`/`RGB8` re-exports). Disable via
+  `default-features = false` to drop `imgref` and `rgb` completely; the
+  slice+stride `ButteraugliReference` API, `linear-planes`, `jxl-xyb`, and
+  `zenpsy` all work without it.
 - **`iir-blur`**: O(N) recursive Gaussian instead of FIR convolution; faster on
   non-AVX-512 hardware but not score-parity with libjxl — off by default.
 - **`linear-planes`**: the [`linear_planes`](https://docs.rs/butteraugli/latest/butteraugli/linear_planes/)
   module — a documented, supported API for callers that already hold planar
-  linear-light `f32` planes. See [Planar linear-light input](#planar-linear-light-input).
+  linear-light `f32` planes. Works with or without `imgref`. See
+  [Planar linear-light input](#planar-linear-light-input).
 - **`zenpsy`**: optional `zenpsy-api` 0.1 adapter (`zenpixels` 0.6 frames, re-exported as
   `zenpsy_api::zenpixels`) with owned reference preparation,
   pooled diagnostic lending, score-only defaults, and parent-cache regions.
-  Accepts BT.709 sRGB RGB8 or linear RGBF32 packed/planar input (minimum 8×8).
+  Works with or without `imgref`. Accepts BT.709 sRGB `RGB8` or linear BT.709
+  `RGBF32` packed/planar input (minimum 8×8) and refuses ICC/wide-gamut/alpha/HDR
+  frames; convert arbitrary frames with `zenpixels-convert` first — see
+  [Color-managed `zenpixels` frames](#color-managed-zenpixels-frames-zenpsy).
   The opt-in map key is `butteraugli.diffmap`; `max_threads` is a worker
   ceiling (runs serially when the current pool is larger), bit-identical.
-- **`jxl-xyb`**: direct standardized JXL XYB ingress through
-  `jxl_xyb::JxlXyb` and `ButteraugliReference::{new_jxl_xyb, compare_jxl_xyb}`.
-  Uses the default JXL opsin matrix and explicit source intensity; supports
-  `Numerics::Fast`.
+- **`jxl-xyb`**: **fast analytic bridge** from standard ISO/IEC 18181-1 XYB
+  through `jxl_xyb::JxlXyb` and `ButteraugliReference::{new_jxl_xyb, compare_jxl_xyb}`
+  (default opsin matrix and bias only, libjxl `opsin_params.h` constants, no CMS;
+  works with or without `imgref`). **Not bit-identical** to
+  `XYB -> linear RGB -> butteraugli` (within `2e-4` on score and `pnorm_3`, and
+  `2e-3` on diffmap pixels per its test); refuses custom opsin matrices,
+  quantized/scaled encoder XYB, and `Numerics::LibjxlExact`.
 
 ## Planar linear-light input
 
@@ -511,8 +546,106 @@ let scores = scorer.score_into(&distorted, &mut diffmap)?;
 
 Scores are bit-identical to the equivalent default-API calls
 (`ButteraugliReference::new_linear_planar` + `compare_linear_planar` for
-`Walk::WholeImage`, `butteraugli_linear_strip_with_config` for `Walk::Strip`) —
+`Walk::WholeImage`, `ButteraugliReference::compare_linear_strip_with_config` /
+`butteraugli_linear_strip_with_config` for `Walk::Strip`) —
 `tests/linear_planes_parity.rs` asserts exact `f64` equality, not a tolerance.
+
+## Color-managed `zenpixels` frames (`zenpsy`)
+
+`butteraugli` takes no runtime CMS or `zenpixels-convert` dependency. With the
+`zenpsy` feature enabled, `ButteraugliMetric` accepts BT.709 sRGB `RGB8` and
+linear BT.709 `RGBF32` frames and **refuses** ICC-tagged, wide-gamut, alpha, or
+HDR inputs rather than silently misinterpreting them.
+
+To score arbitrary `zenpixels` frames (such as Display P3, Adobe RGB,
+ICC-tagged `RGBA16`, or CMYK), explicitly **refuse untagged or unknown colour
+spaces** and convert to linear BT.709 `RGBF32` via
+[`zenpixels-convert`](https://crates.io/crates/zenpixels-convert) with the
+pure-Rust `cms-lcms` backend first (compilable example in
+`butteraugli/examples/zenpixels_cms.rs`):
+
+```toml
+[dependencies]
+butteraugli = { version = "0.10", default-features = false, features = ["rayon", "zenpsy"] }
+zenpixels-convert = { version = "0.6", features = ["cms-lcms"] }
+```
+
+```rust
+use std::sync::Arc;
+use butteraugli::ButteraugliMetric;
+use butteraugli::zenpsy_api::{EvalOpts, Evaluation, FrameView, Metric};
+use zenpixels_convert::icc_profiles;
+use zenpixels_convert::{
+    AlphaMode, AlphaPolicy, Color, ColorServices, ColorSpace, ConvertExt, ConvertPolicy, Lcms,
+    PixelBuf, PixelFormat, PixelView, Primaries, RenderingIntent, SampleLayout, Transfer, formats,
+};
+
+/// Refuse frames whose colour space is untagged or unknown instead of silently
+/// guessing sRGB/BT.709.
+fn require_known_color(color: &ColorSpace) -> Result<(), &'static str> {
+    match color {
+        ColorSpace::Untagged { .. } => Err("refusing untagged frame: declare a color space"),
+        ColorSpace::Rgb { primaries, transfer, .. }
+            if matches!(primaries, Primaries::Unknown) || matches!(transfer, Transfer::Unknown) =>
+        {
+            Err("refusing RGB frame with unknown primaries or transfer")
+        }
+        ColorSpace::RgbCustom { transfer, .. } | ColorSpace::Gray { transfer, .. }
+            if matches!(transfer, Transfer::Unknown) =>
+        {
+            Err("refusing frame with unknown transfer function")
+        }
+        ColorSpace::Cmyk { icc: None, .. } => Err("refusing CMYK frame without an ICC profile"),
+        _ => Ok(()),
+    }
+}
+
+fn to_linear_bt709(
+    view: &PixelView<'_>,
+    cms_policy: &ConvertPolicy,
+    matte_policy: &ConvertPolicy,
+) -> Result<PixelBuf, Box<dyn std::error::Error>> {
+    require_known_color(view.format().color())?;
+    if view.format().color().alpha() != AlphaMode::None {
+        // Step 1: CMS-convert colour channels to linear BT.709 keeping alpha.
+        let linear_rgba = view.convert_to(&formats::RGBAF32_LINEAR, cms_policy)?;
+        // Step 2: Composite alpha onto an explicit linear matte (Butteraugli is RGB-only).
+        Ok(linear_rgba.convert_to(&formats::RGBF32_LINEAR, matte_policy)?)
+    } else {
+        Ok(view.convert_to(&formats::RGBF32_LINEAR, cms_policy)?)
+    }
+}
+
+// Configure real CMS evaluation via pure-Rust `Lcms` (`with_icc_substitution(false)`
+// ensures ICC profiles are never substituted or silently ignored).
+let services = ColorServices::with_cms_binding(Lcms::binding());
+let cms_policy = ConvertPolicy::working_linear()
+    .with_color_services(&services)
+    .with_icc_substitution(false);
+let matte_policy =
+    ConvertPolicy::working_linear().with_alpha(AlphaPolicy::CompositeOnto(Color::BLACK));
+
+// Example: Display P3 ICC-tagged 16-bit RGBA frames.
+let p3_icc = ColorSpace::from_icc(
+    Arc::from(icc_profiles::DISPLAY_P3_V4),
+    AlphaMode::Straight,
+    RenderingIntent::RelativeColorimetric,
+)?;
+let fmt = PixelFormat::new(SampleLayout::RGBA16, p3_icc)?;
+let ref_buf = PixelBuf::from_typed(ref_rgba16, width, height, fmt.clone())?;
+let dist_buf = PixelBuf::from_typed(dist_rgba16, width, height, fmt)?;
+
+let ref_linear = to_linear_bt709(&ref_buf.as_view(), &cms_policy, &matte_policy)?;
+let dist_linear = to_linear_bt709(&dist_buf.as_view(), &cms_policy, &matte_policy)?;
+
+let mut metric = ButteraugliMetric::new();
+let out = metric.evaluate(
+    &FrameView::Packed(ref_linear.as_view()),
+    &FrameView::Packed(dist_linear.as_view()),
+    EvalOpts::new(),
+)?;
+println!("butteraugli max: {:.4}", out.scores().next().unwrap().value);
+```
 
 ## Performance
 
@@ -531,21 +664,25 @@ same build is fast everywhere:
 No C dependencies. The library itself is 100% safe Rust in every feature combination.
 
 
-> **ICC profiles:** this crate assumes sRGB input. libjxl's `butteraugli_main`
-> applies ICC profile and gAMA/cHRM transforms via its CMS before scoring. Images
-> with non-sRGB ICC profiles (Adobe RGB, Display P3, ProPhoto RGB) will produce
-> different scores between the two implementations. Strip ICC profiles or convert
-> to sRGB before comparing.
+> **ICC profiles:** `butteraugli` takes no runtime CMS dependency; raw byte and
+> `imgref` entry points assume BT.709/sRGB (or linear BT.709). libjxl's
+> `butteraugli_main` applies ICC profile and `gAMA`/`cHRM` transforms via its
+> CMS before scoring. For ICC-tagged or wide-gamut inputs (Display P3, Adobe RGB,
+> ProPhoto RGB, RGBA16, CMYK), convert to linear BT.709 `RGBF32` via
+> `zenpixels-convert` (`cms-lcms`) first — see
+> [Color-managed `zenpixels` frames](#color-managed-zenpixels-frames-zenpsy).
+> Profiles are never silently ignored when using that path (and unknown or
+> untagged colour spaces are refused up front).
 
 ## API comparison with C++ libjxl
 
 | Feature | C++ butteraugli | This crate |
 |---------|-----------------|------------|
-| Input format | Linear RGB float | sRGB u8 or linear RGB f32 |
-| Color space | Linear RGB only | sRGB (auto-converted) or linear |
-| ICC profiles | CMS transforms to linear sRGB | Assumes sRGB (profiles ignored) |
-| Channel layout | Planar | Interleaved RGB via `imgref` (planar also supported) |
-| Stride support | Manual | Built-in via `ImgRef::new_stride()` |
+| Input format | Linear RGB float | sRGB u8 or linear RGB f32 (plus `zenpixels` via `zenpsy`) |
+| Color space | Linear RGB only | sRGB (auto-converted) or linear BT.709 |
+| ICC profiles | CMS transforms to linear sRGB | Convert via `zenpixels-convert` (CMS) first — profiles are never silently ignored on that path (core crate has no CMS dep) |
+| Channel layout | Planar | Slice+stride planar/interleaved always; optional `imgref` (`default` feature) and `zenpsy` |
+| Stride support | Manual | Built-in via `ButteraugliReference::*_planar` / `LinearPlanes::with_stride` (always) and `ImgRef::new_stride()` (`imgref` feature) |
 
 ### XYB note
 
@@ -560,9 +697,14 @@ XYB. Key differences:
 - **Biases**: large additive biases (`~1.76, ~1.76, ~12.23`) vs jpegli's small
   bias (`~0.0038`).
 
-Provide RGB input unless using the opt-in `jxl-xyb` bridge. That bridge
-reconstructs raw Butteraugli absorbances algebraically, then applies dynamic
-adaptation. It accepts standardized XYB, after undoing encoder-specific scaling.
+Provide RGB input unless using the opt-in `jxl-xyb` feature. `jxl-xyb` is a
+**fast analytic bridge** from standard ISO/IEC 18181-1 XYB (default opsin matrix
+and bias only, libjxl `opsin_params.h` constants, no CMS): it reconstructs raw
+Butteraugli absorbances algebraically, then applies dynamic adaptation. It is
+**not bit-identical** to `XYB -> linear RGB -> butteraugli` (within `2e-4` on
+score and `pnorm_3`, and `2e-3` on diffmap pixels per its test), and it refuses
+custom opsin matrices, quantized/scaled encoder XYB (undo encoder scaling
+first), and `Numerics::LibjxlExact`.
 
 
 ## References

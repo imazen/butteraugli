@@ -8,6 +8,8 @@
 //! inside the strip's interior region. Score parity follows from
 //! exact diffmap parity at the interior pixels.
 
+#![cfg(feature = "imgref")]
+
 use butteraugli::{
     ButteraugliParams, ButteraugliReference, Img, ImgRef, RGB, RGB8, butteraugli,
     butteraugli_linear, butteraugli_linear_strip, butteraugli_strip,
