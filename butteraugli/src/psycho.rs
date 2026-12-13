@@ -51,23 +51,6 @@ impl PsychoImage {
         }
     }
 
-    /// Creates a new PsychoImage using pooled buffers (dirty, caller must overwrite).
-    #[must_use]
-    pub(crate) fn from_pool(width: usize, height: usize, pool: &BufferPool) -> Self {
-        Self {
-            uhf: [
-                ImageF::from_pool_dirty(width, height, pool),
-                ImageF::from_pool_dirty(width, height, pool),
-            ],
-            hf: [
-                ImageF::from_pool_dirty(width, height, pool),
-                ImageF::from_pool_dirty(width, height, pool),
-            ],
-            mf: Image3F::from_pool_dirty(width, height, pool),
-            lf: Image3F::from_pool_dirty(width, height, pool),
-        }
-    }
-
     /// Heap bytes backing the frequency-decomposed planes (uhf×2 + hf×2 +
     /// mf×3 + lf×3 = 10 `ImageF` planes at this scale). See
     /// [`crate::ButteraugliReference::memory_bytes`].
@@ -356,65 +339,87 @@ fn process_uhf_hf_y(
 /// Below this threshold, the overhead of spawning tasks exceeds the benefit.
 const MIN_PIXELS_FOR_BLUR_PARALLEL: usize = 768 * 768;
 
-/// Separates LF (low frequency) and MF (medium frequency) components.
-fn separate_lf_and_mf_numerics<const EXACT: bool>(
+/// Separates LF (low frequency) and MF (medium frequency) components,
+/// allocating MF only as each LF blur finishes instead of pre-allocating
+/// dummy LF planes that would immediately be swapped out and discarded.
+fn separate_lf_and_mf_alloc<const EXACT: bool>(
     xyb: &Image3F,
-    lf: &mut Image3F,
-    mf: &mut Image3F,
     pool: &BufferPool,
     stop: &dyn Stop,
-) -> Result<(), enough::StopReason> {
+) -> Result<(Image3F, Image3F), enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
     let sigma = SIGMA_LF as f32;
     let width = xyb.width();
     let height = xyb.height();
 
-    if width * height >= MIN_PIXELS_FOR_BLUR_PARALLEL {
-        // Blur all 3 planes in parallel (each plane is independent)
-        let (lf0, lf1, lf2) = lf.planes_mut();
-        let (mf0, mf1, mf2) = mf.planes_mut();
-
-        // Swap blurred result directly into LF (no copy), compute MF = orig - LF
-        let blur_plane = |xyb_plane: &ImageF,
-                          lf_out: &mut ImageF,
-                          mf_out: &mut ImageF|
-         -> Result<(), enough::StopReason> {
-            let mut blurred = crate::exact::blur_numerics::<EXACT>(xyb_plane, sigma, pool, &stop)?;
-            // Swap blurred into lf_out — both have same dimensions, avoids copy
-            core::mem::swap(lf_out, &mut blurred);
-            blurred.recycle(pool); // recycle the old dirty lf_out buffer
-            subtract_images(xyb_plane, lf_out, mf_out);
-            Ok(())
+    let (mut lf, mf) = if width * height >= MIN_PIXELS_FOR_BLUR_PARALLEL {
+        let blur_plane = |xyb_plane: &ImageF| -> Result<(ImageF, ImageF), enough::StopReason> {
+            let blurred = crate::exact::blur_numerics::<EXACT>(xyb_plane, sigma, pool, &stop)?;
+            let mut mf_out = ImageF::from_pool_dirty(width, height, pool);
+            subtract_images(xyb_plane, &blurred, &mut mf_out);
+            Ok((blurred, mf_out))
         };
 
         let (r0, (r1, r2)) = maybe_join(
-            || blur_plane(xyb.plane(0), lf0, mf0),
-            || {
-                maybe_join(
-                    || blur_plane(xyb.plane(1), lf1, mf1),
-                    || blur_plane(xyb.plane(2), lf2, mf2),
-                )
-            },
+            || blur_plane(xyb.plane(0)),
+            || maybe_join(|| blur_plane(xyb.plane(1)), || blur_plane(xyb.plane(2))),
         );
-        r0?;
-        r1?;
-        r2?;
-    } else {
-        for i in 0..3 {
-            let mut blurred =
-                crate::exact::blur_numerics::<EXACT>(xyb.plane(i), sigma, pool, &stop)?;
-            // Swap blurred into LF plane — avoids full-image copy
-            let lf_plane = lf.plane_mut(i);
-            core::mem::swap(lf_plane, &mut blurred);
-            blurred.recycle(pool);
-            // MF = original - LF
-            subtract_images(xyb.plane(i), lf.plane(i), mf.plane_mut(i));
+        match (r0, r1, r2) {
+            (Ok((lf0, mf0)), Ok((lf1, mf1)), Ok((lf2, mf2))) => (
+                Image3F::from_planes(lf0, lf1, lf2),
+                Image3F::from_planes(mf0, mf1, mf2),
+            ),
+            (r0, r1, r2) => {
+                let mut err = None;
+                for r in [r0, r1, r2] {
+                    match r {
+                        Ok((a, b)) => {
+                            a.recycle(pool);
+                            b.recycle(pool);
+                        }
+                        Err(e) => {
+                            if err.is_none() {
+                                err = Some(e);
+                            }
+                        }
+                    }
+                }
+                return Err(err.expect("at least one plane failed"));
+            }
         }
-    }
+    } else {
+        let mut lfs: [Option<ImageF>; 3] = [None, None, None];
+        let mut mfs: [Option<ImageF>; 3] = [None, None, None];
+        for i in 0..3 {
+            let blurred =
+                match crate::exact::blur_numerics::<EXACT>(xyb.plane(i), sigma, pool, &stop) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for p in lfs.into_iter().flatten() {
+                            p.recycle(pool);
+                        }
+                        for p in mfs.into_iter().flatten() {
+                            p.recycle(pool);
+                        }
+                        return Err(e);
+                    }
+                };
+            let mut mf_out = ImageF::from_pool_dirty(width, height, pool);
+            subtract_images(xyb.plane(i), &blurred, &mut mf_out);
+            lfs[i] = Some(blurred);
+            mfs[i] = Some(mf_out);
+        }
+        let [lf0, lf1, lf2] = lfs.map(Option::unwrap);
+        let [mf0, mf1, mf2] = mfs.map(Option::unwrap);
+        (
+            Image3F::from_planes(lf0, lf1, lf2),
+            Image3F::from_planes(mf0, mf1, mf2),
+        )
+    };
 
     // Convert LF to vals space
-    xyb_low_freq_to_vals(lf);
-    Ok(())
+    xyb_low_freq_to_vals(&mut lf);
+    Ok((lf, mf))
 }
 
 /// Processes one MF→HF channel: blur, subtract, apply range function.
@@ -598,51 +603,79 @@ pub fn separate_frequencies(xyb: &Image3F, pool: &BufferPool) -> PsychoImage {
     let width = xyb.width();
     let height = xyb.height();
 
-    let mut ps = PsychoImage::from_pool(width, height, pool);
-
     // Separate into LF and MF
-    separate_lf_and_mf_numerics::<false>(xyb, &mut ps.lf, &mut ps.mf, pool, &enough::Unstoppable)
+    let (lf, mut mf) = separate_lf_and_mf_alloc::<false>(xyb, pool, &enough::Unstoppable)
         .unwrap_or_else(|_| unreachable!());
 
     // Separate MF into MF and HF
-    separate_mf_and_hf_numerics::<false>(&mut ps.mf, &mut ps.hf, pool, &enough::Unstoppable)
+    let mut hf = [
+        ImageF::from_pool_dirty(width, height, pool),
+        ImageF::from_pool_dirty(width, height, pool),
+    ];
+    separate_mf_and_hf_numerics::<false>(&mut mf, &mut hf, pool, &enough::Unstoppable)
         .unwrap_or_else(|_| unreachable!());
 
     // Separate HF into HF and UHF
-    separate_hf_and_uhf_numerics::<false>(&mut ps.hf, &mut ps.uhf, pool, &enough::Unstoppable)
+    let mut uhf = [
+        ImageF::from_pool_dirty(width, height, pool),
+        ImageF::from_pool_dirty(width, height, pool),
+    ];
+    separate_hf_and_uhf_numerics::<false>(&mut hf, &mut uhf, pool, &enough::Unstoppable)
         .unwrap_or_else(|_| unreachable!());
 
-    ps
+    PsychoImage { uhf, hf, mf, lf }
 }
 
 /// Frequency decomposition when the caller owns the XYB planes.
 ///
 /// Only LF/MF extraction reads XYB. Return those three buffers to the pool
-/// immediately afterward so HF/UHF blurs can reuse them instead of keeping
-/// another three full-size planes live until the entire decomposition ends.
+/// immediately afterward so HF/UHF planes and blurs can reuse them instead of
+/// keeping another three full-size planes live until the entire decomposition
+/// ends.
 pub(crate) fn separate_frequencies_owned_numerics<const EXACT: bool>(
     xyb: Image3F,
     pool: &BufferPool,
     stop: &dyn Stop,
 ) -> Result<PsychoImage, enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
-    let mut ps = PsychoImage::from_pool(xyb.width(), xyb.height(), pool);
-    if let Err(e) = separate_lf_and_mf_numerics::<EXACT>(&xyb, &mut ps.lf, &mut ps.mf, pool, &stop)
-    {
-        xyb.recycle(pool);
-        ps.recycle(pool);
-        return Err(e);
-    }
+    let width = xyb.width();
+    let height = xyb.height();
+    let (lf, mut mf) = match separate_lf_and_mf_alloc::<EXACT>(&xyb, pool, &stop) {
+        Ok(v) => v,
+        Err(e) => {
+            xyb.recycle(pool);
+            return Err(e);
+        }
+    };
     xyb.recycle(pool);
-    if let Err(e) = separate_mf_and_hf_numerics::<EXACT>(&mut ps.mf, &mut ps.hf, pool, &stop) {
-        ps.recycle(pool);
+    let mut hf = [
+        ImageF::from_pool_dirty(width, height, pool),
+        ImageF::from_pool_dirty(width, height, pool),
+    ];
+    if let Err(e) = separate_mf_and_hf_numerics::<EXACT>(&mut mf, &mut hf, pool, &stop) {
+        lf.recycle(pool);
+        mf.recycle(pool);
+        for p in hf {
+            p.recycle(pool);
+        }
         return Err(e);
     }
-    if let Err(e) = separate_hf_and_uhf_numerics::<EXACT>(&mut ps.hf, &mut ps.uhf, pool, &stop) {
-        ps.recycle(pool);
+    let mut uhf = [
+        ImageF::from_pool_dirty(width, height, pool),
+        ImageF::from_pool_dirty(width, height, pool),
+    ];
+    if let Err(e) = separate_hf_and_uhf_numerics::<EXACT>(&mut hf, &mut uhf, pool, &stop) {
+        lf.recycle(pool);
+        mf.recycle(pool);
+        for p in hf {
+            p.recycle(pool);
+        }
+        for p in uhf {
+            p.recycle(pool);
+        }
         return Err(e);
     }
-    Ok(ps)
+    Ok(PsychoImage { uhf, hf, mf, lf })
 }
 
 /// Default arithmetic frequency decomposition.
@@ -757,5 +790,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct CountdownStop(core::sync::atomic::AtomicUsize);
+
+    impl enough::Stop for CountdownStop {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            let prev = self.0.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            if prev == 0 {
+                self.0.store(0, core::sync::atomic::Ordering::Relaxed);
+                Err(enough::StopReason::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn may_stop(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn owned_frequency_separation_recycles_buffers_on_cancellation() {
+        // Cover sequential LF/MF, HF, and UHF cancellation cleanup paths.
+        let mut saw_err_small = false;
+        for fail_after in [0usize, 1, 2, 4, 8, 16, 24] {
+            let pool = BufferPool::new();
+            let xyb = Image3F::new(32, 32);
+            let stop = CountdownStop(core::sync::atomic::AtomicUsize::new(fail_after));
+            match separate_frequencies_owned(xyb, &pool, &stop) {
+                Ok(ps) => ps.recycle(&pool),
+                Err(_) => saw_err_small = true,
+            }
+            assert!(pool.cached_count() > 0);
+        }
+        assert!(saw_err_small);
+
+        // Cover parallel LF/MF cancellation cleanup path (>= 768x768), including
+        // partial-success mixes across the 3 parallel plane tasks under both FIR
+        // and IIR blur stop-check cadences.
+        let mut saw_err_large = false;
+        for fail_after in [0usize, 1, 2, 3, 5] {
+            let pool = BufferPool::new();
+            let xyb = Image3F::new(768, 768);
+            let stop = CountdownStop(core::sync::atomic::AtomicUsize::new(fail_after));
+            match separate_frequencies_owned(xyb, &pool, &stop) {
+                Ok(ps) => ps.recycle(&pool),
+                Err(_) => saw_err_large = true,
+            }
+            assert!(pool.cached_count() > 0);
+        }
+        assert!(saw_err_large);
     }
 }
