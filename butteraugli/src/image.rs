@@ -447,6 +447,14 @@ impl ImageF {
         }
     }
 
+    /// Keep the top-left rectangle and preserve the row stride.
+    pub(crate) fn crop(self, width: usize, height: usize) -> Self {
+        assert!(width <= self.width && height <= self.height);
+        let mut data = self.data.into_vec();
+        data.truncate(self.stride * height);
+        Self::from_vec_padded(data, width, height, self.stride)
+    }
+
     /// Creates an image filled with a constant value.
     #[must_use]
     pub fn filled(width: usize, height: usize, value: f32) -> Self {

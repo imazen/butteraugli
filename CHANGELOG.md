@@ -257,6 +257,9 @@ and invisible to semver-checks; it is listed above.
 
 ### Fixed
 
+- For one-shot comparisons with an axis shorter than 8 pixels, compute the
+  max score and `pnorm_3` over the original image extent. Both now describe
+  the same pixels as the cropped diffmap, with either diffmap setting.
 - Reject overflowing scores and p-norms, return a stride error for undersized
   planar strides, and report both sizes on reference dimension mismatches.
 - Keep the half-resolution sampling phase aligned when a strip uses an odd

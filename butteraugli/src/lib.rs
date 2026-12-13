@@ -231,8 +231,7 @@ fn reflect_index(i: usize, n: usize) -> usize {
 /// passes need ≥8 px). Returns `None` when the image is already ≥ `min`
 /// on both axes (the caller scores the borrow directly) or is empty. The
 /// original pixels occupy the top-left `w × h` region of the result, so
-/// a diffmap computed on the padded image can be cropped back with
-/// [`crop_diffmap`].
+/// a diffmap computed on the padded image can be cropped back before scoring.
 fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -251,17 +250,6 @@ fn reflect_pad_to_min<T: Copy>(img: ImgRef<T>, min: usize) -> Option<ImgVec<T>> 
         }
     }
     Some(Img::new(out, pw, ph))
-}
-
-/// Crop a per-pixel diffmap back to the logical `w × h` (top-left
-/// sub-rectangle) after the inputs were reflect-padded by
-/// [`reflect_pad_to_min`]. No-op when already the requested size.
-fn crop_diffmap(dm: ImgVec<f32>, w: usize, h: usize) -> ImgVec<f32> {
-    if dm.width() == w && dm.height() == h {
-        return dm;
-    }
-    let (buf, cw, ch) = dm.as_ref().sub_image(0, 0, w, h).to_contiguous_buf();
-    Img::new(buf.into_owned(), cw, ch)
 }
 
 /// Error type for butteraugli operations.
@@ -740,8 +728,7 @@ impl ButteraugliResult {
 /// "Input scaling" notes).
 ///
 /// Images smaller than 8×8 (down to 1×1) are reflect(mirror)-padded up to
-/// the 8×8 floor and scored; the returned diffmap is cropped back to the
-/// input dimensions.
+/// the 8×8 floor. Scores and the optional diffmap cover the input pixels.
 ///
 /// # Arguments
 /// * `img1` - First image (sRGB, supports stride via ImgRef)
@@ -836,8 +823,7 @@ pub fn butteraugli_with_stop(
 
     // Reflect(mirror)-pad sub-8px inputs up to the 8×8 floor so a small
     // image scores down to 1×1 instead of erroring. NO-OP at ≥8px
-    // (scores the borrows directly); the diffmap is cropped back to the
-    // logical extent below.
+    // (scores the borrows directly); reduce over the original dimensions.
     let pad1 = reflect_pad_to_min(img1, 8);
     let pad2 = reflect_pad_to_min(img2, 8);
     let (i1, i2) = match (pad1.as_ref(), pad2.as_ref()) {
@@ -845,7 +831,7 @@ pub fn butteraugli_with_stop(
         _ => (img1, img2),
     };
 
-    let result = diff::compute_butteraugli_imgref(i1, i2, params, params.compute_diffmap, stop)?;
+    let result = diff::compute_butteraugli_imgref(i1, i2, (w1, h1), params, stop)?;
 
     if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
@@ -854,10 +840,7 @@ pub fn butteraugli_with_stop(
     Ok(ButteraugliResult {
         score: result.score,
         pnorm_3: result.pnorm_3,
-        diffmap: result
-            .diffmap
-            .map(image::ImageF::into_imgvec)
-            .map(|dm| crop_diffmap(dm, w1, h1)),
+        diffmap: result.diffmap.map(image::ImageF::into_imgvec),
     })
 }
 
@@ -877,8 +860,7 @@ pub fn butteraugli_with_stop(
 /// `intensity_target` to that peak in nits.
 ///
 /// Images smaller than 8×8 (down to 1×1) are reflect(mirror)-padded up to
-/// the 8×8 floor and scored; the returned diffmap is cropped back to the
-/// input dimensions.
+/// the 8×8 floor. Scores and the optional diffmap cover the input pixels.
 ///
 /// # Arguments
 /// * `img1` - First image (linear RGB, `1.0` = `intensity_target` nits)
@@ -971,8 +953,7 @@ pub fn butteraugli_linear_with_stop(
         _ => (img1, img2),
     };
 
-    let result =
-        diff::compute_butteraugli_linear_imgref(i1, i2, params, params.compute_diffmap, stop)?;
+    let result = diff::compute_butteraugli_linear_imgref(i1, i2, (w1, h1), params, stop)?;
 
     if !result.score.is_finite() || !result.pnorm_3.is_finite() {
         return Err(ButteraugliError::NonFiniteResult);
@@ -981,10 +962,7 @@ pub fn butteraugli_linear_with_stop(
     Ok(ButteraugliResult {
         score: result.score,
         pnorm_3: result.pnorm_3,
-        diffmap: result
-            .diffmap
-            .map(image::ImageF::into_imgvec)
-            .map(|dm| crop_diffmap(dm, w1, h1)),
+        diffmap: result.diffmap.map(image::ImageF::into_imgvec),
     })
 }
 

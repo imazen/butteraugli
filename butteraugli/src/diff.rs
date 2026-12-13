@@ -1112,18 +1112,52 @@ pub fn compute_butteraugli_linear_impl(
     params: &ButteraugliParams,
     stop: &dyn Stop,
 ) -> Result<InternalResult, ButteraugliError> {
-    compute_butteraugli_linear_impl_mode(rgb1, rgb2, width, height, params, true, stop)
+    compute_butteraugli_linear_impl_mode(
+        rgb1,
+        rgb2,
+        (width, height),
+        (width, height),
+        params,
+        true,
+        stop,
+    )
 }
 
-pub(crate) fn compute_butteraugli_linear_impl_mode(
+fn compute_butteraugli_linear_impl_mode(
     rgb1: &[f32],
     rgb2: &[f32],
-    width: usize,
-    height: usize,
+    size: (usize, usize),
+    output_size: (usize, usize),
     params: &ButteraugliParams,
     want_diffmap: bool,
     stop: &dyn Stop,
 ) -> Result<InternalResult, ButteraugliError> {
+    let (width, height) = size;
+    if output_size != size {
+        // Reflect-padding supplies context for the kernel. Only pixels in
+        // the original image contribute to the reductions.
+        let (w, h) = output_size;
+        stop.check().map_err(ButteraugliError::Cancelled)?;
+        if rgb1 == rgb2 {
+            return Ok(InternalResult {
+                score: 0.0,
+                pnorm_3: 0.0,
+                diffmap: want_diffmap.then(|| ImageF::new(w, h)),
+            });
+        }
+        // The shorter padded axis is 8px, below the half-resolution floor.
+        let diffmap =
+            compute_diffmap_single_resolution_linear(rgb1, rgb2, width, height, params, stop)
+                .map_err(ButteraugliError::Cancelled)?
+                .crop(w, h);
+        let (score, pnorm_3) = compute_score_from_diffmap(&diffmap);
+        return Ok(InternalResult {
+            score,
+            pnorm_3,
+            diffmap: want_diffmap.then_some(diffmap),
+        });
+    }
+
     if params.numerics() == crate::Numerics::LibjxlExact {
         return crate::exact::linear_mode(rgb1, rgb2, width, height, params, want_diffmap, stop);
     }
@@ -1196,8 +1230,8 @@ pub(crate) fn compute_butteraugli_linear_impl_mode(
 pub(crate) fn compute_butteraugli_imgref(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
+    output_size: (usize, usize),
     params: &ButteraugliParams,
-    compute_diffmap: bool,
     stop: &dyn Stop,
 ) -> Result<InternalResult, ButteraugliError> {
     let width = img1.width();
@@ -1212,10 +1246,10 @@ pub(crate) fn compute_butteraugli_imgref(
     compute_butteraugli_linear_impl_mode(
         &linear1,
         &linear2,
-        width,
-        height,
+        (width, height),
+        output_size,
         params,
-        compute_diffmap,
+        params.compute_diffmap(),
         stop,
     )
 }
@@ -1241,8 +1275,8 @@ pub(crate) fn imgref_srgb_to_linear_f32(img: ImgRef<RGB8>) -> Vec<f32> {
 pub(crate) fn compute_butteraugli_linear_imgref(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
+    output_size: (usize, usize),
     params: &ButteraugliParams,
-    compute_diffmap: bool,
     stop: &dyn Stop,
 ) -> Result<InternalResult, ButteraugliError> {
     let width = img1.width();
@@ -1252,7 +1286,15 @@ pub(crate) fn compute_butteraugli_linear_imgref(
     let rgb1 = imgref_rgbf32_to_f32_vec(img1);
     let rgb2 = imgref_rgbf32_to_f32_vec(img2);
 
-    compute_butteraugli_linear_impl_mode(&rgb1, &rgb2, width, height, params, compute_diffmap, stop)
+    compute_butteraugli_linear_impl_mode(
+        &rgb1,
+        &rgb2,
+        (width, height),
+        output_size,
+        params,
+        params.compute_diffmap(),
+        stop,
+    )
 }
 
 /// Converts ImgRef<RGB<f32>> to a contiguous Vec<f32> in RGB order.
