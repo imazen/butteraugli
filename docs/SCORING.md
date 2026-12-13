@@ -128,98 +128,19 @@ an explicit matte first.
 > when using that path (and unknown or untagged colour spaces are refused up
 > front).
 
-With the `zenpsy` feature enabled, `ButteraugliMetric` accepts BT.709 sRGB
-`RGB8` and linear BT.709 `RGBF32` frames and **refuses** ICC-tagged, wide-gamut,
-alpha, or HDR inputs rather than silently misinterpreting them.
+With the `zenpsy` feature enabled, `ButteraugliMetric` accepts **only** BT.709
+`RGB8_SRGB` and linear BT.709 `RGBF32_LINEAR` frames (packed or planar, ≥ 8×8,
+identity orientation) and **refuses** ICC-tagged, wide-gamut, alpha, or HDR
+frames rather than silently misinterpreting them.
 
-To score arbitrary `zenpixels` frames, explicitly **refuse untagged or unknown
-colour spaces** and convert to linear BT.709 `RGBF32` via
-[`zenpixels-convert`](https://crates.io/crates/zenpixels-convert) with the
-pure-Rust `cms-lcms` backend first (compilable, CI-run example in
-[`butteraugli/examples/zenpixels_cms.rs`](../butteraugli/examples/zenpixels_cms.rs)):
-
-```toml
-[dependencies]
-butteraugli = { version = "0.10", default-features = false, features = ["rayon", "zenpsy"] }
-zenpixels-convert = { version = "0.6", features = ["cms-lcms"] }
-```
-
-```rust
-use std::sync::Arc;
-use butteraugli::ButteraugliMetric;
-use butteraugli::zenpsy_api::{EvalOpts, Evaluation, FrameView, Metric};
-use zenpixels_convert::icc_profiles;
-use zenpixels_convert::{
-    AlphaMode, AlphaPolicy, Color, ColorServices, ColorSpace, ConvertExt, ConvertPolicy, Lcms,
-    PixelBuf, PixelFormat, PixelView, Primaries, RenderingIntent, SampleLayout, Transfer, formats,
-};
-
-/// Refuse frames whose colour space is untagged or unknown instead of silently
-/// guessing sRGB/BT.709.
-fn require_known_color(color: &ColorSpace) -> Result<(), &'static str> {
-    match color {
-        ColorSpace::Untagged { .. } => Err("refusing untagged frame: declare a color space"),
-        ColorSpace::Rgb { primaries, transfer, .. }
-            if matches!(primaries, Primaries::Unknown) || matches!(transfer, Transfer::Unknown) =>
-        {
-            Err("refusing RGB frame with unknown primaries or transfer")
-        }
-        ColorSpace::RgbCustom { transfer, .. } | ColorSpace::Gray { transfer, .. }
-            if matches!(transfer, Transfer::Unknown) =>
-        {
-            Err("refusing frame with unknown transfer function")
-        }
-        ColorSpace::Cmyk { icc: None, .. } => Err("refusing CMYK frame without an ICC profile"),
-        _ => Ok(()),
-    }
-}
-
-fn to_linear_bt709(
-    view: &PixelView<'_>,
-    cms_policy: &ConvertPolicy,
-    matte_policy: &ConvertPolicy,
-) -> Result<PixelBuf, Box<dyn std::error::Error>> {
-    require_known_color(view.format().color())?;
-    if view.format().color().alpha() != AlphaMode::None {
-        // Step 1: CMS-convert colour channels to linear BT.709 keeping alpha.
-        let linear_rgba = view.convert_to(&formats::RGBAF32_LINEAR, cms_policy)?;
-        // Step 2: Composite alpha onto an explicit linear matte (Butteraugli is RGB-only).
-        Ok(linear_rgba.convert_to(&formats::RGBF32_LINEAR, matte_policy)?)
-    } else {
-        Ok(view.convert_to(&formats::RGBF32_LINEAR, cms_policy)?)
-    }
-}
-
-// Configure real CMS evaluation via pure-Rust `Lcms` (`with_icc_substitution(false)`
-// ensures ICC profiles are never substituted or silently ignored).
-let services = ColorServices::with_cms_binding(Lcms::binding());
-let cms_policy = ConvertPolicy::working_linear()
-    .with_color_services(&services)
-    .with_icc_substitution(false);
-let matte_policy =
-    ConvertPolicy::working_linear().with_alpha(AlphaPolicy::CompositeOnto(Color::BLACK));
-
-// Example: Display P3 ICC-tagged 16-bit RGBA frames.
-let p3_icc = ColorSpace::from_icc(
-    Arc::from(icc_profiles::DISPLAY_P3_V4),
-    AlphaMode::Straight,
-    RenderingIntent::RelativeColorimetric,
-)?;
-let fmt = PixelFormat::new(SampleLayout::RGBA16, p3_icc)?;
-let ref_buf = PixelBuf::from_typed(ref_rgba16, width, height, fmt.clone())?;
-let dist_buf = PixelBuf::from_typed(dist_rgba16, width, height, fmt)?;
-
-let ref_linear = to_linear_bt709(&ref_buf.as_view(), &cms_policy, &matte_policy)?;
-let dist_linear = to_linear_bt709(&dist_buf.as_view(), &cms_policy, &matte_policy)?;
-
-let mut metric = ButteraugliMetric::new();
-let out = metric.evaluate(
-    &FrameView::Packed(ref_linear.as_view()),
-    &FrameView::Packed(dist_linear.as_view()),
-    EvalOpts::new(),
-)?;
-println!("butteraugli max: {:.4}", out.scores().next().unwrap().value);
-```
+- For the generic metric trait (`score`, `prepare_reference`, `EvalOpts`, maps,
+  cancellation) and the full `zenpixels-convert` (`cms-lcms`) conversion guide,
+  see the centralized [`zenpsy-api` docs](https://docs.rs/zenpsy-api) and
+  [`zenpsy-api` guide](https://github.com/imazen/zenpixels/blob/main/zenpsy-api/README.md).
+- For a standalone compiling CMS example in this repository (Display P3 ICC
+  `RGBA16` and opaque `RGB16` converted with `Lcms` and
+  `with_icc_substitution(false)` before scoring with `ButteraugliMetric`), see
+  [`butteraugli/examples/zenpixels_cms.rs`](../butteraugli/examples/zenpixels_cms.rs).
 
 ## Difference maps and aggregations
 
