@@ -19,7 +19,7 @@
   </picture>
 </a>
 
-Pure-Rust, 100% safe port of **butteraugli** from [libjxl](https://github.com/libjxl/libjxl), with runtime SIMD dispatch (AVX-512 / AVX2 / SSE4.2 / NEON / WASM128) and zero C dependencies. Scores measure perceived max-norm image difference (`0.0` identical, `< 1.0` good / `BUTTERAUGLI_GOOD`, `1.0–2.0` subtle, `> 2.0` visible / `BUTTERAUGLI_BAD`), agreeing with libjxl's `butteraugli_main` to within FMA rounding noise.
+Butteraugli scores how different two images look to a human, as a pure-Rust, 100% safe port of [libjxl](https://github.com/libjxl/libjxl)'s metric (no C dependencies; AVX-512, AVX2, NEON and WASM SIMD chosen at runtime). `0.0` means identical, below `1.0` is good, and above `2.0` is a visible difference; scores match libjxl's `butteraugli_main` to within FMA rounding.
 
 ## Quick start
 
