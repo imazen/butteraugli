@@ -19,6 +19,7 @@ exclude = [
 [[bin]]
 name = "butteraugli"
 path = "src/main.rs"
+doc = false
 
 [features]
 default = []
