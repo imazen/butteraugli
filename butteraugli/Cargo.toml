@@ -28,7 +28,16 @@ features = ["linear-planes", "zenpsy", "jxl-xyb"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["rayon", "avx512"]
+default = ["rayon", "avx512", "imgref"]
+# Convenience `imgref`/`rgb` typed wrappers (`butteraugli`, `butteraugli_linear`,
+# `butteraugli_strip`, `ButteraugliReference::{from_srgb,from_linear,compare_srgb*,
+# compare_linear_imgref*,new_linear_planes*,compare_*_linear_planes_with*}`,
+# `ButteraugliResult::diffmap`, `linear_planes::Scores::diffmap`, and root
+# `Img`/`ImgRef`/`ImgVec`/`RGB`/`RGB8` re-exports). Enabled by default.
+# Disable (`default-features = false`) to drop the `imgref` and `rgb`
+# dependencies; the slice+stride `ButteraugliReference` API, `linear-planes`,
+# `jxl-xyb`, and `zenpsy` all work without it.
+imgref = ["dep:imgref", "dep:rgb"]
 # The `linear_planes` module: a small, documented, SUPPORTED API for callers
 # that already hold planar linear-light f32 image data (encoders scoring a
 # reconstruction, GPU backends checking parity, batch scorers reusing one
@@ -39,7 +48,11 @@ default = ["rayon", "avx512"]
 # when enabled. Scores are bit-identical to the equivalent default-API calls
 # (tests/linear_planes_parity.rs).
 linear-planes = []
-# Optional standardized JXL XYB ingress.
+# Fast analytic bridge from standard ISO/IEC 18181-1 XYB (default opsin matrix
+# and bias only, libjxl `opsin_params.h` constants, no CMS). Not bit-identical
+# to `XYB -> linear RGB -> butteraugli` (within 2e-4 on score/pnorm_3 and 2e-3
+# on diffmap pixels per its test); refuses custom opsin matrices,
+# quantized/scaled encoder XYB, and `Numerics::LibjxlExact`.
 jxl-xyb = []
 # Optional zenpsy-api 0.1 adapter (zenpixels 0.6 frames).
 zenpsy = ["dep:zenpsy-api"]
@@ -86,8 +99,8 @@ how-far = { version = "0.1.0", default-features = false }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
-imgref.workspace = true
-rgb.workspace = true
+imgref = { workspace = true, optional = true }
+rgb = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 # Cooperative cancellation trait (`&dyn enough::Stop`) for the `*_with_stop`
 # entry points. The crate is `std` (not `no_std`), so default features are fine.
@@ -98,6 +111,8 @@ enough = "0.4.5"
 
 [dev-dependencies]
 zenpsy-testkit = "0.1.0"
+# For the README/examples CMS color conversion example only (never a runtime dep).
+zenpixels-convert = { version = "0.6.1", features = ["cms-lcms"] }
 # Exercise scalar and all available SIMD paths in numerics parity tests.
 archmage = { workspace = true, features = ["testable_dispatch"] }
 # Image I/O for testing
@@ -123,3 +138,31 @@ jpeg-decoder = "0.3.2"
 
 # Property-based testing
 proptest = "1.11.0"
+
+[[example]]
+name = "bench"
+required-features = ["imgref"]
+
+[[example]]
+name = "callgrind_single"
+required-features = ["imgref"]
+
+[[example]]
+name = "compare"
+required-features = ["imgref"]
+
+[[example]]
+name = "libjxl_parity"
+required-features = ["imgref"]
+
+[[example]]
+name = "precompute_bench"
+required-features = ["imgref"]
+
+[[example]]
+name = "strip_memory"
+required-features = ["imgref"]
+
+[[example]]
+name = "zenpixels_cms"
+required-features = ["zenpsy"]

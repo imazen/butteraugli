@@ -1,8 +1,8 @@
 //! Optional zenpsy-api ingress. BT.709 sRGB RGB8 and linear RGBF32 packed or
 //! planar frames are accepted; helpers refuse pending orientation and metadata.
 //! Diagnostic maps are borrowed from native scratch, and owned only on request.
+use crate::image::PlaneView;
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliReference, ButteraugliScratch};
-use imgref::{Img, ImgRef};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapView, Metric,
@@ -16,6 +16,70 @@ static MAP: ScoreSpec =
     ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower).with_perfect(0.0);
 
 /// Configured optional adapter; all preparation results own their reference cache.
+///
+/// Accepts BT.709 sRGB `RGB8` and linear BT.709 `RGBF32` frames (packed or
+/// planar, ≥ 8×8) and refuses ICC-tagged, wide-gamut, alpha, or HDR frames
+/// instead of silently misinterpreting them.
+///
+/// To score arbitrary `zenpixels` frames (for example Display P3 ICC-tagged
+/// `RGBA16`), refuse unknown/untagged colour spaces explicitly and convert to
+/// linear BT.709 `RGBF32` via `zenpixels-convert` with a CMS backend first:
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use butteraugli::ButteraugliMetric;
+/// use butteraugli::zenpsy_api::{EvalOpts, Evaluation, FrameView, Metric};
+/// use zenpixels_convert::icc_profiles;
+/// use zenpixels_convert::{
+///     AlphaMode, AlphaPolicy, Color, ColorServices, ColorSpace, ConvertExt, ConvertPolicy, Lcms,
+///     PixelBuf, PixelFormat, PixelView, Primaries, RenderingIntent, SampleLayout, Transfer,
+///     formats,
+/// };
+///
+/// fn to_linear_bt709(
+///     view: &PixelView<'_>,
+///     cms_policy: &ConvertPolicy,
+///     matte_policy: &ConvertPolicy,
+/// ) -> Result<PixelBuf, Box<dyn std::error::Error>> {
+///     match view.format().color() {
+///         ColorSpace::Untagged { .. } => return Err("refusing untagged frame".into()),
+///         ColorSpace::Rgb { primaries: Primaries::Unknown, .. }
+///         | ColorSpace::Rgb { transfer: Transfer::Unknown, .. }
+///         | ColorSpace::RgbCustom { transfer: Transfer::Unknown, .. }
+///         | ColorSpace::Gray { transfer: Transfer::Unknown, .. } => {
+///             return Err("refusing unknown color primaries or transfer".into());
+///         }
+///         ColorSpace::Cmyk { icc: None, .. } => return Err("refusing untagged CMYK".into()),
+///         _ => {}
+///     }
+///     if view.format().color().alpha() != AlphaMode::None {
+///         let linear_rgba = view.convert_to(&formats::RGBAF32_LINEAR, cms_policy)?;
+///         Ok(linear_rgba.convert_to(&formats::RGBF32_LINEAR, matte_policy)?)
+///     } else {
+///         Ok(view.convert_to(&formats::RGBF32_LINEAR, cms_policy)?)
+///     }
+/// }
+///
+/// let services = ColorServices::with_cms_binding(Lcms::binding());
+/// let cms_policy = ConvertPolicy::working_linear()
+///     .with_color_services(&services)
+///     .with_icc_substitution(false);
+/// let matte_policy =
+///     ConvertPolicy::working_linear().with_alpha(AlphaPolicy::CompositeOnto(Color::BLACK));
+///
+/// let p3_icc = ColorSpace::from_icc(
+///     Arc::from(icc_profiles::DISPLAY_P3_V4),
+///     AlphaMode::Straight,
+///     RenderingIntent::RelativeColorimetric,
+/// )?;
+/// let fmt = PixelFormat::new(SampleLayout::RGBA16, p3_icc)?;
+/// let src = PixelBuf::from_typed(vec![32768u16; 16 * 16 * 4], 16, 16, fmt)?;
+/// let linear = to_linear_bt709(&src.as_view(), &cms_policy, &matte_policy)?;
+/// let frame = FrameView::Packed(linear.as_view());
+/// let out = ButteraugliMetric::new().evaluate(&frame, &frame, EvalOpts::new())?;
+/// assert!(out.scores().next().unwrap().value < 1e-6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct ButteraugliMetric {
     params: ButteraugliParams,
@@ -85,14 +149,14 @@ fn bounded<R>(opts: EvalOpts<'_>, f: impl FnOnce() -> R) -> R {
     crate::diff::with_thread_ceiling(opts.max_threads(), f)
 }
 enum Input<'a> {
-    Borrowed([ImgRef<'a, f32>; 3]),
+    Borrowed([PlaneView<'a, f32>; 3]),
     Owned([Vec<f32>; 3], usize, usize),
 }
 impl Input<'_> {
-    fn planes(&self) -> [ImgRef<'_, f32>; 3] {
+    fn planes(&self) -> [PlaneView<'_, f32>; 3] {
         match self {
             Self::Borrowed(p) => *p,
-            Self::Owned(p, w, h) => core::array::from_fn(|c| Img::new(&p[c][..], *w, *h)),
+            Self::Owned(p, w, h) => core::array::from_fn(|c| PlaneView::new(&p[c][..], *w, *h)),
         }
     }
 }
@@ -115,7 +179,7 @@ fn input<'a>(
     if let helpers::RgbInput::LinearPlanar(p) = validated {
         // Borrow single-slab, f32-aligned planes zero-copy. Banded or
         // unaligned planes fall through to the packing path below.
-        let plane = |i: usize| -> MetricResult<Option<ImgRef<'_, f32>>> {
+        let plane = |i: usize| -> MetricResult<Option<PlaneView<'_, f32>>> {
             let p = &p.planes()[i];
             let Some((data, stride)) = p
                 .as_strided_samples::<f32>()
@@ -123,7 +187,7 @@ fn input<'a>(
             else {
                 return Ok(None);
             };
-            let view = Img::new_stride(data, p.width() as usize, p.height() as usize, stride);
+            let view = PlaneView::new_stride(data, p.width() as usize, p.height() as usize, stride);
             if view.rows().flatten().any(|v| !v.is_finite()) {
                 return Err(error(ErrorKind::InvalidInput));
             }
@@ -177,7 +241,7 @@ impl Evaluation for Borrowed<'_> {
 fn lend(
     s: f64,
     p: f64,
-    map: Option<ImgRef<'_, f32>>,
+    map: Option<PlaneView<'_, f32>>,
     consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
 ) -> MetricResult<()> {
     let map = map
@@ -297,7 +361,7 @@ impl PrepareReference for ButteraugliMetric {
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         let input = input(r, o, &self.params)?;
         let mut reference = bounded(o, || {
-            ButteraugliReference::new_linear_planes_with_pulse(
+            ButteraugliReference::new_linear_planes_with_pulse_inner(
                 input.planes(),
                 self.params.clone(),
                 o.pulse(),

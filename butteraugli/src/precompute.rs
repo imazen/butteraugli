@@ -32,14 +32,14 @@
 use enough::Stop;
 
 use crate::diff::maybe_join;
-use crate::image::{BufferPool, Image3F, ImageF};
+use crate::image::{BufferPool, Image3F, ImageF, PlaneView};
 use crate::mask::PrecomputedMask;
 use crate::opsin::{linear_planar_to_xyb_butteraugli_stop, linear_rgb_to_xyb_butteraugli_stop};
 use crate::psycho::{PsychoImage, separate_frequencies_owned};
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliResult, check_finite_f32};
 
 fn validate_linear_planes(
-    planes: [imgref::ImgRef<'_, f32>; 3],
+    planes: [PlaneView<'_, f32>; 3],
     width: usize,
     height: usize,
 ) -> Result<(), ButteraugliError> {
@@ -583,7 +583,7 @@ impl ButteraugliReference {
         check_finite_f32(&b[..min_size], "planar b")?;
 
         Self::from_validated_linear_planes(
-            [r, g, b].map(|p| imgref::Img::new_stride(p, width, height, stride)),
+            [r, g, b].map(|p| PlaneView::new_stride(p, width, height, stride)),
             params,
         )
     }
@@ -596,19 +596,16 @@ impl ButteraugliReference {
     /// # Errors
     /// Refuses mismatched geometry, axes below 8, invalid parameters or
     /// nonfinite active samples. Color interpretation is the caller's contract.
+    #[cfg(feature = "imgref")]
     pub fn new_linear_planes(
         planes: [imgref::ImgRef<'_, f32>; 3],
         params: ButteraugliParams,
     ) -> Result<Self, ButteraugliError> {
-        Self::new_linear_planes_with_stop(planes, params, &enough::Unstoppable)
-    }
-
-    pub(crate) fn new_linear_planes_with_stop(
-        planes: [imgref::ImgRef<'_, f32>; 3],
-        params: ButteraugliParams,
-        stop: &dyn Stop,
-    ) -> Result<Self, ButteraugliError> {
-        Self::new_linear_planes_with_pulse(planes, params, &how_far::StopOnly::borrowed(stop))
+        Self::new_linear_planes_with_pulse(
+            planes,
+            params,
+            &how_far::StopOnly::borrowed(&enough::Unstoppable),
+        )
     }
 
     /// Prepare independently strided reference planes with scale/row progress.
@@ -616,8 +613,18 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Refuses invalid inputs/parameters, cancellation and nonfinite data.
+    #[cfg(feature = "imgref")]
     pub fn new_linear_planes_with_pulse(
         planes: [imgref::ImgRef<'_, f32>; 3],
+        params: ButteraugliParams,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Self, ButteraugliError> {
+        Self::new_linear_planes_with_pulse_inner(planes.map(PlaneView::from_imgref), params, pulse)
+    }
+
+    #[cfg_attr(not(any(feature = "imgref", feature = "zenpsy")), allow(dead_code))]
+    pub(crate) fn new_linear_planes_with_pulse_inner(
+        planes: [PlaneView<'_, f32>; 3],
         params: ButteraugliParams,
         pulse: &dyn how_far::Pulse,
     ) -> Result<Self, ButteraugliError> {
@@ -629,14 +636,14 @@ impl ButteraugliReference {
     }
 
     fn from_validated_linear_planes(
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         params: ButteraugliParams,
     ) -> Result<Self, ButteraugliError> {
         Self::from_validated_linear_planes_with_stop(planes, params, &enough::Unstoppable)
     }
 
     fn from_validated_linear_planes_with_stop(
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         params: ButteraugliParams,
         stop: &dyn Stop,
     ) -> Result<Self, ButteraugliError> {
@@ -648,7 +655,7 @@ impl ButteraugliReference {
     }
 
     fn from_validated_linear_planes_with_pulse(
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         params: ButteraugliParams,
         pulse: &dyn how_far::Pulse,
     ) -> Result<Self, ButteraugliError> {
@@ -704,7 +711,7 @@ impl ButteraugliReference {
                     let (sub_r, sub_g, sub_b, sw, sh) =
                         subsample_planar_rgb_views_2x(planes, &pool);
                     let sub_xyb_res = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
-                        [&sub_r[..], &sub_g[..], &sub_b[..]].map(|p| imgref::Img::new(p, sw, sh)),
+                        [&sub_r[..], &sub_g[..], &sub_b[..]].map(|p| PlaneView::new(p, sw, sh)),
                         intensity_target,
                         &pool,
                         scale,
@@ -787,6 +794,7 @@ impl ButteraugliReference {
     /// # Errors
     /// Refuses invalid/alignment/bounds, candidate geometry, nonfinite samples,
     /// cancellation or nonfinite scores.
+    #[cfg(feature = "imgref")]
     pub fn compare_region_linear_planes_with<T>(
         &self,
         rect: (usize, usize, usize, usize),
@@ -808,6 +816,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Same errors as [`Self::compare_region_linear_planes_with`].
+    #[cfg(feature = "imgref")]
     pub fn compare_region_linear_planes_with_pulse<T>(
         &self,
         rect: (usize, usize, usize, usize),
@@ -816,12 +825,17 @@ impl ButteraugliReference {
         pulse: &dyn how_far::Pulse,
         consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
-        self.compare_region_with_mode(rect, planes, scratch, true, pulse, |s, p, m| {
-            consume(s, p, m.expect("requested map"))
-        })
+        self.compare_region_with_mode(
+            rect,
+            planes.map(PlaneView::from_imgref),
+            scratch,
+            true,
+            pulse,
+            |s, p, m| consume(s, p, m.expect("requested map").into_imgref()),
+        )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "imgref"))]
     pub(crate) fn compare_region_linear_planes_with_mode<T>(
         &self,
         rect: (usize, usize, usize, usize),
@@ -833,22 +847,23 @@ impl ButteraugliReference {
     ) -> Result<T, ButteraugliError> {
         self.compare_region_with_mode(
             rect,
-            planes,
+            planes.map(PlaneView::from_imgref),
             scratch,
             want_map,
             &how_far::StopOnly::borrowed(stop),
-            consume,
+            |s, p, m| consume(s, p, m.map(PlaneView::into_imgref)),
         )
     }
 
+    #[cfg_attr(not(any(feature = "imgref", feature = "zenpsy")), allow(dead_code))]
     pub(crate) fn compare_region_with_mode<T>(
         &self,
         rect: (usize, usize, usize, usize),
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         scratch: &mut ButteraugliScratch,
         want_map: bool,
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+        consume: impl FnOnce(f64, f64, Option<PlaneView<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
         pulse.check().map_err(ButteraugliError::Cancelled)?;
         self.validate_region(rect)?;
@@ -982,17 +997,12 @@ impl ButteraugliReference {
             dm.recycle(&self.pool);
             return Err(ButteraugliError::NonFiniteResult);
         }
-        let diffmap = if self.params.compute_diffmap() {
-            Some(dm.into_imgvec())
+        if self.params.compute_diffmap() {
+            Ok(ButteraugliResult::from_image(score, pnorm_3, Some(dm)))
         } else {
             dm.recycle(&self.pool);
-            None
-        };
-        Ok(ButteraugliResult {
-            score,
-            pnorm_3,
-            diffmap,
-        })
+            Ok(ButteraugliResult::score_only(score, pnorm_3))
+        }
     }
 
     /// Compare a distorted sRGB image against the precomputed reference.
@@ -1205,8 +1215,8 @@ impl ButteraugliReference {
     /// the caller passes a persistent `Vec<f32>` that is reused across
     /// successive compares (e.g. across butteraugli-loop iterations in an
     /// encoder), avoiding the per-call fresh `width * height * 4 B`
-    /// allocation that the [`ButteraugliResult::diffmap`] return path
-    /// produces.
+    /// allocation that [`ButteraugliResult::diffmap_data`] / `diffmap`
+    /// return paths produce.
     ///
     /// On entry, `diffmap_out` may be any size; it is resized to
     /// `self.width() * self.height()` and overwritten with the diffmap.
@@ -1527,6 +1537,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Returns an error if the image is smaller than 8x8 pixels.
+    #[cfg(feature = "imgref")]
     pub fn from_srgb(
         img: imgref::ImgRef<rgb::RGB8>,
         params: ButteraugliParams,
@@ -1567,6 +1578,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Returns an error if the image is smaller than 8x8 pixels.
+    #[cfg(feature = "imgref")]
     pub fn from_linear(
         img: imgref::ImgRef<rgb::RGB<f32>>,
         params: ButteraugliParams,
@@ -1593,6 +1605,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Returns an error if dimensions don't match the reference.
+    #[cfg(feature = "imgref")]
     pub fn compare_srgb(
         &self,
         img: imgref::ImgRef<rgb::RGB8>,
@@ -1610,6 +1623,7 @@ impl ButteraugliReference {
     /// # Errors
     /// As [`Self::compare_srgb`], plus [`ButteraugliError::Cancelled`] if
     /// `stop` signals cancellation.
+    #[cfg(feature = "imgref")]
     pub fn compare_srgb_with_stop(
         &self,
         img: imgref::ImgRef<rgb::RGB8>,
@@ -1632,6 +1646,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Returns an error if dimensions don't match the reference.
+    #[cfg(feature = "imgref")]
     pub fn compare_linear_imgref(
         &self,
         img: imgref::ImgRef<rgb::RGB<f32>>,
@@ -1649,6 +1664,7 @@ impl ButteraugliReference {
     /// # Errors
     /// As [`Self::compare_linear_imgref`], plus [`ButteraugliError::Cancelled`]
     /// if `stop` signals cancellation.
+    #[cfg(feature = "imgref")]
     pub fn compare_linear_imgref_with_stop(
         &self,
         img: imgref::ImgRef<rgb::RGB<f32>>,
@@ -1837,11 +1853,7 @@ impl ButteraugliReference {
                 sub.recycle(pool);
             }
             let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
-            return Ok(ButteraugliResult {
-                score,
-                pnorm_3,
-                diffmap: None,
-            });
+            return Ok(ButteraugliResult::score_only(score, pnorm_3));
         }
 
         // Run full-res and half-res in parallel (shared pool via Mutex)
@@ -1922,11 +1934,7 @@ impl ButteraugliReference {
 
         let (score, pnorm_3) = compute_score_from_diffmap(&diffmap);
 
-        Ok(ButteraugliResult {
-            score,
-            pnorm_3,
-            diffmap: Some(diffmap.into_imgvec()),
-        })
+        Ok(ButteraugliResult::from_image(score, pnorm_3, Some(diffmap)))
     }
 
     /// Lend a native diffmap before its scratch is recycled. No map export or
@@ -1937,6 +1945,7 @@ impl ButteraugliReference {
     /// # Errors
     /// Refuses geometry/nonfinite active samples, cancellation or a native
     /// computation failure. Cancellation is checked before invoking the consumer.
+    #[cfg(feature = "imgref")]
     pub fn compare_linear_planes_with<T>(
         &self,
         planes: [imgref::ImgRef<'_, f32>; 3],
@@ -1950,23 +1959,28 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// Same input, cancellation and numerical errors as [`Self::compare_linear_planes_with`].
+    #[cfg(feature = "imgref")]
     pub fn compare_linear_planes_with_pulse<T>(
         &self,
         planes: [imgref::ImgRef<'_, f32>; 3],
         pulse: &dyn how_far::Pulse,
         consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
-        self.compare_linear_planes_with_mode(planes, true, pulse, |s, p, m| {
-            consume(s, p, m.expect("requested map"))
-        })
+        self.compare_linear_planes_with_mode(
+            planes.map(PlaneView::from_imgref),
+            true,
+            pulse,
+            |s, p, m| consume(s, p, m.expect("requested map").into_imgref()),
+        )
     }
 
+    #[cfg_attr(not(any(feature = "imgref", feature = "zenpsy")), allow(dead_code))]
     pub(crate) fn compare_linear_planes_with_mode<T>(
         &self,
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         want_diffmap: bool,
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+        consume: impl FnOnce(f64, f64, Option<PlaneView<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
         pulse.check().map_err(ButteraugliError::Cancelled)?;
         validate_linear_planes(planes, self.width, self.height)?;
@@ -1994,11 +2008,7 @@ impl ButteraugliReference {
                 &self.pool,
                 false,
                 pulse,
-                |score, pnorm_3, _| ButteraugliResult {
-                    score,
-                    pnorm_3,
-                    diffmap: None,
-                },
+                |score, pnorm_3, _| ButteraugliResult::score_only(score, pnorm_3),
             )?;
             if !result.score.is_finite() || !result.pnorm_3.is_finite() {
                 return Err(ButteraugliError::NonFiniteResult);
@@ -2064,8 +2074,7 @@ impl ButteraugliReference {
                         let (sub_r, sub_g, sub_b, sw, sh) =
                             subsample_planar_rgb_views_2x(planes, pool);
                         let sub_xyb_res = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
-                            [&sub_r[..], &sub_g[..], &sub_b[..]]
-                                .map(|p| imgref::Img::new(p, sw, sh)),
+                            [&sub_r[..], &sub_g[..], &sub_b[..]].map(|p| PlaneView::new(p, sw, sh)),
                             intensity_target,
                             pool,
                             scale,
@@ -2151,7 +2160,7 @@ impl ButteraugliReference {
         stop: &dyn Stop,
     ) -> Result<(f64, f64), ButteraugliError> {
         self.compare_linear_planes_impl_with(
-            [r, g, b].map(|p| imgref::Img::new_stride(p, self.width, self.height, stride)),
+            [r, g, b].map(|p| PlaneView::new_stride(p, self.width, self.height, stride)),
             stop,
             |score, pnorm_3, map| {
                 let needed = self.width * self.height;
@@ -2170,9 +2179,9 @@ impl ButteraugliReference {
 
     fn compare_linear_planes_impl_with<T>(
         &self,
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         stop: &dyn Stop,
-        consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
+        consume: impl FnOnce(f64, f64, PlaneView<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
         self.compare_linear_planes_impl_with_pulse(
             planes,
@@ -2183,9 +2192,9 @@ impl ButteraugliReference {
 
     fn compare_linear_planes_impl_with_pulse<T>(
         &self,
-        planes: [imgref::ImgRef<'_, f32>; 3],
+        planes: [PlaneView<'_, f32>; 3],
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, imgref::ImgRef<'_, f32>) -> T,
+        consume: impl FnOnce(f64, f64, PlaneView<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
         // Cooperative cancellation: outermost per-scale boundary — checked
         // before the scale dispatch below, never inside the kernels.
@@ -2245,8 +2254,7 @@ impl ButteraugliReference {
                         let (sub_r, sub_g, sub_b, sw, sh) =
                             subsample_planar_rgb_views_2x(planes, pool);
                         let sub_xyb = crate::opsin::linear_planes_to_xyb_butteraugli_with_pulse(
-                            [&sub_r[..], &sub_g[..], &sub_b[..]]
-                                .map(|p| imgref::Img::new(p, sw, sh)),
+                            [&sub_r[..], &sub_g[..], &sub_b[..]].map(|p| PlaneView::new(p, sw, sh)),
                             intensity_target,
                             pool,
                             scale,
@@ -2295,7 +2303,7 @@ impl ButteraugliReference {
         let (score, pnorm_3) = compute_score_from_diffmap(&diffmap);
 
         let diffmap = crate::image::PooledImageF::wrap(diffmap, pool);
-        let view = imgref::Img::new_stride(diffmap.data(), width, height, diffmap.stride());
+        let view = PlaneView::new_stride(diffmap.data(), width, height, diffmap.stride());
         Ok(consume(score, pnorm_3, view))
     }
 
@@ -2454,11 +2462,7 @@ impl ButteraugliReference {
                 sub.recycle(pool);
             }
             let (score, pnorm_3) = reduced.map_err(ButteraugliError::Cancelled)?;
-            return Ok(ButteraugliResult {
-                score,
-                pnorm_3,
-                diffmap: None,
-            });
+            return Ok(ButteraugliResult::score_only(score, pnorm_3));
         }
 
         // Run full-res and half-res in parallel (shared pool via Mutex)
@@ -2549,11 +2553,7 @@ impl ButteraugliReference {
 
         let (score, pnorm_3) = compute_score_from_diffmap(&diffmap);
 
-        Ok(ButteraugliResult {
-            score,
-            pnorm_3,
-            diffmap: Some(diffmap.into_imgvec()),
-        })
+        Ok(ButteraugliResult::from_image(score, pnorm_3, Some(diffmap)))
     }
 }
 
@@ -3302,16 +3302,16 @@ fn subsample_planar_rgb_2x(
     pool: &BufferPool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, usize, usize) {
     subsample_planar_rgb_views_2x(
-        [r, g, b].map(|p| imgref::Img::new_stride(p, width, height, stride)),
+        [r, g, b].map(|p| PlaneView::new_stride(p, width, height, stride)),
         pool,
     )
 }
 fn subsample_planar_rgb_views_2x(
-    planes: [imgref::ImgRef<'_, f32>; 3],
+    planes: [PlaneView<'_, f32>; 3],
     pool: &BufferPool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, usize, usize) {
     let (width, height) = (planes[0].width(), planes[0].height());
-    let [r, g, b] = planes.map(|p| *p.buf());
+    let [r, g, b] = planes.map(|p| p.buf());
     let strides = planes.map(|p| p.stride());
     let out_width = width.div_ceil(2);
     let out_height = height.div_ceil(2);
@@ -3392,8 +3392,8 @@ mod tests {
                 assert_eq!(actual.score, expected.score);
                 assert_eq!(actual.pnorm_3, expected.pnorm_3);
                 assert_eq!(
-                    actual.diffmap.unwrap().buf(),
-                    expected.diffmap.unwrap().buf()
+                    actual.diffmap_data().unwrap(),
+                    expected.diffmap_data().unwrap()
                 );
                 assert!(warm.pool.retained_bytes() <= (24 * plane_bytes).min(256 * 1024 * 1024));
             }
@@ -3584,7 +3584,7 @@ mod tests {
     // the IIR recursion (different blur call sites trigger different inlining),
     // producing ~1e-5 FMA-rounding differences that exceed this 1e-10 tolerance.
     // The IIR feature is documented as approximate; gating to FIR-only.
-    #[cfg(not(feature = "iir-blur"))]
+    #[cfg(all(feature = "imgref", not(feature = "iir-blur")))]
     #[test]
     fn test_precompute_matches_full_compute() {
         // This is the critical parity test
@@ -3658,6 +3658,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_precompute_linear_matches_full() {
         let width = 32;
@@ -3705,6 +3706,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imgref")]
     #[test]
     fn test_precompute_with_multiresolution() {
         // Test with image large enough for multiresolution
@@ -3848,7 +3850,7 @@ mod tests {
         let owned = reference
             .compare_linear_planar(&r2, &g2, &b2, width)
             .expect("compare_linear_planar");
-        let owned_diffmap = owned.diffmap.as_ref().expect("diffmap present");
+        let owned_diffmap = owned.diffmap_data().expect("diffmap present");
 
         // Into variant — first call with empty Vec
         let mut diffmap_out: Vec<f32> = Vec::new();
@@ -3869,12 +3871,7 @@ mod tests {
             owned.pnorm_3,
             pnorm_into
         );
-        for (i, (&a, &b)) in owned_diffmap
-            .buf()
-            .iter()
-            .zip(diffmap_out.iter())
-            .enumerate()
-        {
+        for (i, (&a, &b)) in owned_diffmap.iter().zip(diffmap_out.iter()).enumerate() {
             assert!((a - b).abs() < 1e-7, "diffmap[{i}]: owned={a}, into={b}");
         }
 
@@ -4068,9 +4065,103 @@ mod tests {
         assert_eq!(after_score.0.to_bits(), baseline_score.0.to_bits());
         assert_eq!(after_score.1.to_bits(), baseline_score.1.to_bits());
     }
+    #[test]
+    fn test_linear_planar_rejects_stride_less_than_width() {
+        let buf = vec![0.5f32; 16 * 16];
+        let err = ButteraugliReference::new_linear_planar(
+            &buf,
+            &buf,
+            &buf,
+            16,
+            16,
+            8,
+            ButteraugliParams::default(),
+        )
+        .err()
+        .expect("stride < width must error");
+        assert!(
+            matches!(
+                err,
+                ButteraugliError::InvalidParameter { name: "stride", .. }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let valid = ButteraugliReference::new_linear_planar(
+            &buf,
+            &buf,
+            &buf,
+            16,
+            16,
+            16,
+            ButteraugliParams::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            valid.compare_linear_planar(&buf, &buf, &buf, 8),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+        assert!(matches!(
+            valid.compare_linear_planar_with_stop(&buf, &buf, &buf, 8, &enough::Unstoppable),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+        let mut dm = Vec::new();
+        assert!(matches!(
+            valid.compare_linear_planar_into(&buf, &buf, &buf, 8, &mut dm),
+            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
+        ));
+    }
+
+    #[cfg(feature = "jxl-xyb")]
+    #[test]
+    fn test_compare_jxl_xyb_dimension_mismatch_error_variant() {
+        let buf16 = vec![0.0f32; 16 * 16];
+        let buf24 = vec![0.0f32; 24 * 24];
+        let xyb16 = crate::jxl_xyb::JxlXyb::with_stride(
+            [&buf16[..], &buf16[..], &buf16[..]],
+            16,
+            16,
+            16,
+            80.0,
+        )
+        .unwrap();
+        let xyb24 = crate::jxl_xyb::JxlXyb::with_stride(
+            [&buf24[..], &buf24[..], &buf24[..]],
+            24,
+            24,
+            24,
+            80.0,
+        )
+        .unwrap();
+        let bref = ButteraugliReference::new_jxl_xyb(&xyb16, ButteraugliParams::default()).unwrap();
+        let err = bref.compare_jxl_xyb(&xyb24).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ButteraugliError::DimensionMismatch {
+                    w1: 16,
+                    h1: 16,
+                    w2: 24,
+                    h2: 24,
+                    ..
+                }
+            ),
+            "expected DimensionMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_estimated_reference_bytes_does_not_overflow_on_huge_dims() {
+        let bytes = ButteraugliReference::estimated_reference_bytes(
+            usize::MAX,
+            2,
+            &ButteraugliParams::default(),
+        );
+        assert_eq!(bytes, usize::MAX);
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "imgref"))]
 mod region_tests {
     use super::*;
     use imgref::{Img, ImgRef};
@@ -4426,53 +4517,6 @@ mod region_tests {
     }
 
     #[test]
-    fn test_linear_planar_rejects_stride_less_than_width() {
-        let buf = vec![0.5f32; 16 * 16];
-        let err = ButteraugliReference::new_linear_planar(
-            &buf,
-            &buf,
-            &buf,
-            16,
-            16,
-            8,
-            ButteraugliParams::default(),
-        )
-        .err()
-        .expect("stride < width must error");
-        assert!(
-            matches!(
-                err,
-                ButteraugliError::InvalidParameter { name: "stride", .. }
-            ),
-            "unexpected error: {err:?}"
-        );
-
-        let valid = ButteraugliReference::new_linear_planar(
-            &buf,
-            &buf,
-            &buf,
-            16,
-            16,
-            16,
-            ButteraugliParams::default(),
-        )
-        .unwrap();
-        assert!(matches!(
-            valid.compare_linear_planar(&buf, &buf, &buf, 8),
-            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
-        ));
-        assert!(matches!(
-            valid.compare_linear_planar_with_stop(&buf, &buf, &buf, 8, &enough::Unstoppable),
-            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
-        ));
-        let mut dm = Vec::new();
-        assert!(matches!(
-            valid.compare_linear_planar_into(&buf, &buf, &buf, 8, &mut dm),
-            Err(ButteraugliError::InvalidParameter { name: "stride", .. })
-        ));
-    }
-
-    #[test]
     fn test_compare_linear_planes_dimension_mismatch_error_variant() {
         let buf16 = vec![0.25f32; 16 * 16];
         let buf24 = vec![0.25f32; 24 * 24];
@@ -4509,54 +4553,6 @@ mod region_tests {
             ),
             "expected DimensionMismatch, got {err:?}"
         );
-    }
-
-    #[cfg(feature = "jxl-xyb")]
-    #[test]
-    fn test_compare_jxl_xyb_dimension_mismatch_error_variant() {
-        let buf16 = vec![0.0f32; 16 * 16];
-        let buf24 = vec![0.0f32; 24 * 24];
-        let xyb16 = crate::jxl_xyb::JxlXyb::with_stride(
-            [&buf16[..], &buf16[..], &buf16[..]],
-            16,
-            16,
-            16,
-            80.0,
-        )
-        .unwrap();
-        let xyb24 = crate::jxl_xyb::JxlXyb::with_stride(
-            [&buf24[..], &buf24[..], &buf24[..]],
-            24,
-            24,
-            24,
-            80.0,
-        )
-        .unwrap();
-        let bref = ButteraugliReference::new_jxl_xyb(&xyb16, ButteraugliParams::default()).unwrap();
-        let err = bref.compare_jxl_xyb(&xyb24).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ButteraugliError::DimensionMismatch {
-                    w1: 16,
-                    h1: 16,
-                    w2: 24,
-                    h2: 24,
-                    ..
-                }
-            ),
-            "expected DimensionMismatch, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn test_estimated_reference_bytes_does_not_overflow_on_huge_dims() {
-        let bytes = ButteraugliReference::estimated_reference_bytes(
-            usize::MAX,
-            2,
-            &ButteraugliParams::default(),
-        );
-        assert_eq!(bytes, usize::MAX);
     }
 
     #[test]

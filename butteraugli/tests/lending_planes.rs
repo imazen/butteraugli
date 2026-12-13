@@ -1,4 +1,5 @@
 //! Native lending preserves scores/maps without a caller map export allocation.
+#![cfg(feature = "imgref")]
 use butteraugli::{ButteraugliParams, ButteraugliReference, Img, Numerics};
 fn planes(w: usize, h: usize, strides: [usize; 3], delta: f32, padding: f32) -> [Vec<f32>; 3] {
     core::array::from_fn(|c| {

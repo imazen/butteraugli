@@ -1,12 +1,12 @@
 # butteraugli 0.10.0 — breaking release: consumer inventory and migration
 
 Status: **0.10.0 is breaking.** It ships everything prepared for the
-never-published 0.9.4 line (which was skipped) plus three breaking changes.
+never-published 0.9.4 line (which was skipped) plus the breaking changes below.
 This document is the consumer-facing inventory of what breaks, what each
 consumer must do, and the (still optional) `linear-planes` migration
 proposals.
 
-Audited at butteraugli `perf/safe-parity` (0.10.0 line), 2026-12-12. Consumer
+Audited at butteraugli 0.10.0 candidate line, 2026-12-13. Consumer
 call sites re-verified read-only against the branches listed in §2.4.
 
 ## 0. What breaks, and the required actions
@@ -17,8 +17,9 @@ call sites re-verified read-only against the branches listed in §2.4.
 | `forbid-unsafe` feature removed | nobody — it only ever existed in the unpublished 0.9.4 line | — |
 | `internals` feature removed | nobody external (audit §1.1) | use `linear-planes` or the default planar API |
 | `compare*` honours `compute_diffmap = false` | callers reading `result.diffmap` without opting in | set `.with_compute_diffmap(true)` — see §2 |
+| `imgref` + `rgb` moved behind default-on `imgref` feature | **only** `default-features = false` callers using `ImgRef`/`RGB` APIs, root `Img`/`RGB` re-exports, or `result.diffmap` | add `"imgref"` to `features`, or use the slice+stride `ButteraugliReference` API + `diffmap_data()`/`into_diffmap_vec()` — see §7 |
 
-None of the four breaks changes a single score or diffmap pixel.
+None of these breaks changes a single score or diffmap pixel.
 
 ## 1. What consumers actually import today
 
@@ -109,6 +110,13 @@ Delete `unsafe-performance` / `forbid-unsafe` / `internals` from any
 branches (§2.4) found none of them enabling any of the three — the hits for
 `internals` in those repos are `butteraugli-gpu`'s own same-named feature and
 jxl-encoder's internal `__internals`, both unrelated to this crate.
+
+If a consumer disables default features (`default-features = false`) and still
+calls the `ImgRef`/`RGB` APIs (`butteraugli()`, `butteraugli_linear()`,
+`butteraugli_strip()`, `from_srgb`, `compare_srgb`, `*_imgref`,
+`*_linear_planes_with*`, root `Img`/`RGB` re-exports, or `result.diffmap`), add
+`"imgref"` to `features`. Default-features consumers (including `jxl-encoder`
+and `zenmetrics`) get `imgref` automatically — see §7.
 
 ### 2.3 `compute_diffmap` audit
 
@@ -383,3 +391,36 @@ no compatibility promise.
 
 If you are reaching for `internals` to score planar linear-light data, use
 `linear-planes` instead — that is the entire reason it exists.
+
+---
+
+## 7. Optional default-on `imgref` feature (`default-features = false`)
+
+In 0.10.0, `imgref` and `rgb` become optional dependencies gated behind a
+default-on `imgref` feature (`default = ["rayon", "avx512", "imgref"]`). Crate
+internals use crate-owned strided views, so disabling default features removes
+both `imgref` and `rgb` from the dependency graph completely.
+
+**Who is affected:**
+
+- **Default-features callers** (every audited `jxl-encoder` and `zenmetrics`
+  manifest in §1.2): **no change required.** All `ImgRef`/`RGB` functions,
+  methods, struct fields, and root re-exports remain available by default.
+- **`default-features = false` callers using `ImgRef`/`RGB` APIs:** add
+  `"imgref"` to your `features` list:
+
+```toml
+# Before (0.9.x, if you disabled rayon/avx512 via default-features = false):
+butteraugli = { version = "0.9", default-features = false }
+
+# After (0.10.0, to keep butteraugli()/ImgRef/RGB8/result.diffmap):
+butteraugli = { version = "0.10", default-features = false, features = ["imgref"] }
+```
+
+- **`default-features = false` callers that want zero `imgref`/`rgb` deps:**
+  use the unconditional slice+stride API (`ButteraugliReference::new`,
+  `compare`, `new_linear`, `compare_linear`, `new_linear_planar`,
+  `compare_linear_planar*`, `compare_*strip*`), `linear-planes`, `jxl-xyb`, or
+  `zenpsy`, and access diffmaps via `result.diffmap_data()`,
+  `result.diffmap_dimensions()`, or `result.into_diffmap_vec()` (available in
+  all feature configurations, alongside `result.pnorm(p)`).

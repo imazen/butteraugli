@@ -11,7 +11,7 @@
 //! parity-stable, so the whole file is FIR-only (file-level gate — the
 //! per-test gates alone left the shared consts/helpers dead under
 //! `--features iir-blur`, failing clippy -D warnings).
-#![cfg(not(feature = "iir-blur"))]
+#![cfg(all(not(feature = "iir-blur"), feature = "imgref"))]
 
 mod common;
 

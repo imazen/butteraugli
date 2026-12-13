@@ -8,6 +8,8 @@
 //! stats from Rust, and writes the results to /tmp/butteraugli_reference_data.rs
 //! (install as tests/common/reference_data.rs).
 
+#![cfg(feature = "imgref")]
+
 mod common;
 
 use butteraugli::{ButteraugliParams, Img, butteraugli};

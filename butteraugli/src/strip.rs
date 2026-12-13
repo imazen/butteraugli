@@ -69,32 +69,30 @@
 //! ## Example
 //!
 //! ```
-//! use butteraugli::{butteraugli_strip, ButteraugliParams, Img, RGB8};
+//! use butteraugli::{ButteraugliParams, ButteraugliReference};
 //!
 //! let width = 32;
 //! let height = 32;
-//! let pixels: Vec<RGB8> = (0..width * height)
-//!     .map(|i| RGB8::new((i % 256) as u8, ((i * 2) % 256) as u8, ((i * 3) % 256) as u8))
+//! let rgb: Vec<u8> = (0..width * height)
+//!     .flat_map(|i| [(i % 256) as u8, ((i * 2) % 256) as u8, ((i * 3) % 256) as u8])
 //!     .collect();
-//! let img = Img::new(pixels, width, height);
 //!
-//! let result = butteraugli_strip(
-//!     img.as_ref(),
-//!     img.as_ref(),
-//!     &ButteraugliParams::default(),
-//!     16,
-//! )?;
+//! let reference = ButteraugliReference::new(&rgb, width, height, ButteraugliParams::default())?;
+//! let result = reference.compare_strip(&rgb, 16)?;
 //! assert!(result.score < 0.001);
 //! # Ok::<(), butteraugli::ButteraugliError>(())
 //! ```
 
 use enough::Stop;
+#[cfg(feature = "imgref")]
 use imgref::ImgRef;
+#[cfg(feature = "imgref")]
 use rgb::{RGB, RGB8};
 
+#[cfg(feature = "imgref")]
+use crate::diff::imgref_rgbf32_to_f32_vec;
 use crate::diff::{
     self, compute_diffmap_multiresolution_linear, compute_diffmap_single_resolution_linear,
-    imgref_rgbf32_to_f32_vec,
 };
 use crate::image::ImageF;
 use crate::precompute::ButteraugliReference;
@@ -280,6 +278,7 @@ impl StripReducer {
 /// - If image dimensions don't match.
 /// - If images are smaller than 8x8.
 /// - If `strip_height < MIN_STRIP_HEIGHT`.
+#[cfg(feature = "imgref")]
 pub fn butteraugli_strip(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -309,6 +308,7 @@ pub fn butteraugli_strip(
 /// # Errors
 /// As [`butteraugli_strip`], plus [`ButteraugliError::Cancelled`] if `stop`
 /// signals cancellation.
+#[cfg(feature = "imgref")]
 pub fn butteraugli_strip_with_stop(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -331,6 +331,7 @@ pub fn butteraugli_strip_with_stop(
 ///
 /// # Errors
 /// As [`butteraugli_strip`].
+#[cfg(feature = "imgref")]
 pub fn butteraugli_strip_with_config(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -350,6 +351,7 @@ pub fn butteraugli_strip_with_config(
 
 /// Shared body for the sRGB strip entry points; `stop` is threaded to the
 /// strip walker which checks it once per strip.
+#[cfg(feature = "imgref")]
 fn butteraugli_strip_with_config_and_stop(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -389,6 +391,7 @@ fn butteraugli_strip_with_config_and_stop(
 ///
 /// # Errors
 /// As [`butteraugli_strip`].
+#[cfg(feature = "imgref")]
 pub fn butteraugli_linear_strip(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -418,6 +421,7 @@ pub fn butteraugli_linear_strip(
 /// # Errors
 /// As [`butteraugli_linear_strip`], plus [`ButteraugliError::Cancelled`] if
 /// `stop` signals cancellation.
+#[cfg(feature = "imgref")]
 pub fn butteraugli_linear_strip_with_stop(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -440,6 +444,7 @@ pub fn butteraugli_linear_strip_with_stop(
 ///
 /// # Errors
 /// As [`butteraugli_strip`].
+#[cfg(feature = "imgref")]
 pub fn butteraugli_linear_strip_with_config(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -459,6 +464,7 @@ pub fn butteraugli_linear_strip_with_config(
 
 /// Shared body for the linear-RGB strip entry points; `stop` is threaded to the
 /// strip walker which checks it once per strip.
+#[cfg(feature = "imgref")]
 fn butteraugli_linear_strip_with_config_and_stop(
     img1: ImgRef<RGB<f32>>,
     img2: ImgRef<RGB<f32>>,
@@ -512,6 +518,7 @@ fn butteraugli_linear_strip_with_config_and_stop(
     )
 }
 
+#[cfg(feature = "imgref")]
 fn validate_image_pair(
     img1: ImgRef<RGB8>,
     img2: ImgRef<RGB8>,
@@ -651,11 +658,11 @@ pub(crate) fn run_strip_walker_linear(
         return Err(ButteraugliError::NonFiniteResult);
     }
 
-    Ok(ButteraugliResult {
+    Ok(ButteraugliResult::from_parts(
         score,
         pnorm_3,
-        diffmap: full_diffmap.map(|buf| imgref::ImgVec::new(buf, width, height)),
-    })
+        full_diffmap.map(|buf| (buf, width, height)),
+    ))
 }
 
 impl ButteraugliReference {
@@ -903,6 +910,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// As [`ButteraugliReference::compare_strip`].
+    #[cfg(feature = "imgref")]
     pub fn compare_strip_srgb(
         &self,
         img: ImgRef<RGB8>,
@@ -921,6 +929,7 @@ impl ButteraugliReference {
     /// # Errors
     /// As [`Self::compare_strip_srgb`], plus [`ButteraugliError::Cancelled`]
     /// if `stop` signals cancellation.
+    #[cfg(feature = "imgref")]
     pub fn compare_strip_srgb_with_stop(
         &self,
         img: ImgRef<RGB8>,
@@ -945,6 +954,7 @@ impl ButteraugliReference {
     ///
     /// # Errors
     /// As [`ButteraugliReference::compare_strip`].
+    #[cfg(feature = "imgref")]
     pub fn compare_strip_linear_imgref(
         &self,
         img: ImgRef<RGB<f32>>,
@@ -964,6 +974,7 @@ impl ButteraugliReference {
     /// As [`Self::compare_strip_linear_imgref`], plus
     /// [`ButteraugliError::Cancelled`] if `stop` signals cancellation between
     /// strips.
+    #[cfg(feature = "imgref")]
     pub fn compare_strip_linear_imgref_with_stop(
         &self,
         img: ImgRef<RGB<f32>>,

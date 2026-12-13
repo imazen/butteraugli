@@ -414,7 +414,7 @@ fn absorb(v: [f32; 3]) -> [f32; 3] {
 pub(crate) enum Input<'a> {
     Interleaved(&'a [f32]),
     Planar([&'a [f32]; 3], usize),
-    Planes([imgref::ImgRef<'a, f32>; 3]),
+    Planes([crate::image::PlaneView<'a, f32>; 3]),
 }
 
 impl Input<'_> {
@@ -432,7 +432,7 @@ impl Input<'_> {
                 subsample_planar_strides_stop(planes, w, h, [stride; 3], stop)
             }
             Self::Planes(planes) => subsample_planar_strides_stop(
-                planes.map(|p| *p.buf()),
+                planes.map(|p| p.buf()),
                 w,
                 h,
                 planes.map(|p| p.stride()),
@@ -885,6 +885,7 @@ pub(crate) fn multires(
     Ok(full)
 }
 
+#[cfg_attr(not(feature = "imgref"), allow(dead_code))]
 pub(crate) fn linear_mode(
     src: &[f32],
     dst: &[f32],
@@ -1023,12 +1024,12 @@ pub(crate) fn compare_reference_mode(
         pool,
         want_diffmap,
         stop,
-        |score, pnorm_3, map| crate::ButteraugliResult {
-            score,
-            pnorm_3,
-            diffmap: map.map(|m| {
-                imgref::ImgVec::new(m.rows().flatten().copied().collect(), m.width(), m.height())
-            }),
+        |score, pnorm_3, map| {
+            crate::ButteraugliResult::from_parts(
+                score,
+                pnorm_3,
+                map.map(|m| (m.rows().flatten().copied().collect(), m.width(), m.height())),
+            )
         },
     )
 }
@@ -1043,7 +1044,7 @@ pub(crate) fn compare_reference_with<T>(
     pool: &BufferPool,
     want_diffmap: bool,
     stop: &dyn Stop,
-    consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+    consume: impl FnOnce(f64, f64, Option<crate::image::PlaneView<'_, f32>>) -> T,
 ) -> Result<T, ButteraugliError> {
     compare_reference_with_pulse(
         reference,
@@ -1068,7 +1069,7 @@ pub(crate) fn compare_reference_with_pulse<T>(
     pool: &BufferPool,
     want_diffmap: bool,
     pulse: &dyn how_far::Pulse,
-    consume: impl FnOnce(f64, f64, Option<imgref::ImgRef<'_, f32>>) -> T,
+    consume: impl FnOnce(f64, f64, Option<crate::image::PlaneView<'_, f32>>) -> T,
 ) -> Result<T, ButteraugliError> {
     let w = reference.width();
     let h = reference.height();
@@ -1194,12 +1195,18 @@ pub(crate) fn compare_reference_with_pulse<T>(
         Ok(consume(
             score,
             pnorm_3,
-            Some(imgref::Img::new_stride(dm.data(), w, h, dm.stride())),
+            Some(crate::image::PlaneView::new_stride(
+                dm.data(),
+                w,
+                h,
+                dm.stride(),
+            )),
         ))
     })();
     how_far::Complete::complete(stages, result)
 }
 
+#[cfg(feature = "imgref")]
 pub(crate) fn srgb_imgref(img: imgref::ImgRef<rgb::RGB8>, numerics: crate::Numerics) -> Vec<f32> {
     if numerics == crate::Numerics::Fast {
         return crate::diff::imgref_srgb_to_linear_f32(img);

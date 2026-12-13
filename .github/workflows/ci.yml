@@ -90,7 +90,9 @@ jobs:
 
       - name: Run exact numerics and SIMD tier parity without default features (x86-64)
         if: runner.arch == 'X64'
-        run: cargo test -p butteraugli --no-default-features --test exact_numerics
+        run: |
+          cargo test -p butteraugli --no-default-features --test exact_numerics
+          cargo test -p butteraugli --no-default-features --features imgref --test exact_numerics
 
       - name: Run strip parity tests
         run: cargo test -p butteraugli --test strip_parity
@@ -104,24 +106,38 @@ jobs:
   # feature fails here instead of at a consumer's build.
   # ==========================================================================
   features:
-    name: Features (${{ matrix.features }})
+    name: Features (${{ matrix.label }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - linear-planes
-          - iir-blur
+        include:
+          - label: no-default-features
+            args: --no-default-features
+          - label: no-default-features,rayon,zenpsy,jxl-xyb,linear-planes
+            args: --no-default-features --features rayon,zenpsy,jxl-xyb,linear-planes
+            example: zenpixels_cms
+          - label: linear-planes
+            args: --features linear-planes
+          - label: iir-blur
+            args: --features iir-blur
           # Crate-internal kernel re-exports used by butteraugli-bench.
-          - __bench
+          - label: __bench
+            args: --features __bench
           # iir-blur x linear-planes had no coverage until 2026-08-28, and it is
           # the combination where the strip walker stops being interior-exact
           # (the halo argument needs FIR finite support). See strip.rs Parity.
-          - linear-planes,iir-blur
+          - label: linear-planes,iir-blur
+            args: --features linear-planes,iir-blur
           # Opt-in ingress added with the zenpsy-api 0.1 / zenpixels 0.6 port.
-          - zenpsy
-          - jxl-xyb
-          - zenpsy,jxl-xyb,linear-planes
+          - label: zenpsy
+            args: --features zenpsy
+            example: zenpixels_cms
+          - label: jxl-xyb
+            args: --features jxl-xyb
+          - label: zenpsy,jxl-xyb,linear-planes
+            args: --features zenpsy,jxl-xyb,linear-planes
+            example: zenpixels_cms
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -130,13 +146,18 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy -p butteraugli --lib --tests --features ${{ matrix.features }} -- -D warnings
+        run: cargo clippy -p butteraugli --lib --tests ${{ matrix.args }} -- -D warnings
       - name: Test
-        run: cargo test -p butteraugli --features ${{ matrix.features }}
+        run: cargo test -p butteraugli ${{ matrix.args }}
+      - name: Build and run CMS example
+        if: matrix.example != ''
+        run: |
+          cargo clippy -p butteraugli --example ${{ matrix.example }} ${{ matrix.args }} -- -D warnings
+          cargo run -p butteraugli --example ${{ matrix.example }} ${{ matrix.args }}
       # The `Documentation` job only builds default features, so a broken
       # intra-doc link inside a gated module reaches docs.rs unnoticed.
       - name: Build documentation
-        run: cargo doc -p butteraugli --no-deps --features ${{ matrix.features }}
+        run: cargo doc -p butteraugli --no-deps ${{ matrix.args }}
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -219,13 +240,19 @@ jobs:
       - name: Check (wasm32-unknown-unknown, simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: cargo check --target wasm32-unknown-unknown -p butteraugli --lib
+        run: |
+          cargo check --target wasm32-unknown-unknown -p butteraugli --lib
+          cargo check --target wasm32-unknown-unknown -p butteraugli --lib --no-default-features
       - name: Check (wasm32-wasip1, simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: cargo check --target wasm32-wasip1 -p butteraugli --lib
+        run: |
+          cargo check --target wasm32-wasip1 -p butteraugli --lib
+          cargo check --target wasm32-wasip1 -p butteraugli --lib --no-default-features
       - name: Check (wasm32-wasip1, scalar)
-        run: cargo check --target wasm32-wasip1 -p butteraugli --lib
+        run: |
+          cargo check --target wasm32-wasip1 -p butteraugli --lib
+          cargo check --target wasm32-wasip1 -p butteraugli --lib --no-default-features
 
   # Documentation build
   docs:
@@ -249,7 +276,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89.0
       - name: Check library and CLI production dependencies
-        run: cargo check -p butteraugli -p butteraugli-cli --locked
+        run: |
+          cargo check -p butteraugli -p butteraugli-cli --locked
+          cargo check -p butteraugli --no-default-features --locked
 
   # Code coverage
   coverage:

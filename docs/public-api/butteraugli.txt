@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: butteraugli.txt 168 lines (supported surface) | butteraugli.features.txt 86 added (features: avx512,corpus-tests,iir-blur,jxl-xyb,linear-planes,rayon,zenpsy) | butteraugli.internal.txt 63 lines (82 hidden + 0 excluded-feature)
+# files: butteraugli.txt 171 lines (supported surface) | butteraugli.features.txt 89 added (features: avx512,corpus-tests,iir-blur,imgref,jxl-xyb,linear-planes,rayon,zenpsy) | butteraugli.internal.txt 63 lines (82 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)         9
 #   pub consts/statics                          4
 #   free functions                             11
-#   inherent methods                          105
+#   inherent methods                          108
 #   struct fields                              15
 #   enum variants                               8
 #   re-exports                                  6
@@ -23,10 +23,10 @@
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                           72
+#   (root)                           75
 #   precompute                       88
 
-## items (158 lines)
+## items (161 lines)
 
 pub mod butteraugli
 pub use Img
@@ -164,6 +164,9 @@ pub fn precompute::ButteraugliReference::compare_strip_with_stop(&self, &[u8], u
 pub ButteraugliResult::diffmap: core::option::Option<imgref::ImgVec<f32>>
 pub ButteraugliResult::pnorm_3: f64
 pub ButteraugliResult::score: f64
+pub fn ButteraugliResult::diffmap_data(&self) -> core::option::Option<&[f32]>
+pub fn ButteraugliResult::diffmap_dimensions(&self) -> core::option::Option<(usize, usize)>
+pub fn ButteraugliResult::into_diffmap_vec(self) -> core::option::Option<alloc::vec::Vec<f32>>
 pub fn ButteraugliResult::max_norm(&self) -> f64
 pub fn ButteraugliResult::pnorm(&self, f64) -> core::option::Option<f64>
 pub struct ButteraugliScratch [also: precompute]

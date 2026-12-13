@@ -48,7 +48,7 @@ fn exact_planar_ingresses_match_srgb_and_account_retained_storage() {
         (max.to_bits(), p3.to_bits()),
         (expected.score.to_bits(), expected.pnorm_3.to_bits())
     );
-    assert_eq!(&map, expected.diffmap.as_ref().unwrap().buf());
+    assert_eq!(&map, expected.diffmap_data().unwrap());
     let (max, p3) = planar
         .compare_linear_planar_into(&ap[0], &ap[1], &ap[2], stride, &mut map)
         .unwrap();
@@ -69,7 +69,7 @@ fn exact_planar_ingresses_match_srgb_and_account_retained_storage() {
             (scores.max_norm.to_bits(), scores.pnorm_3.to_bits()),
             (expected.score.to_bits(), expected.pnorm_3.to_bits())
         );
-        assert_eq!(&map, expected.diffmap.as_ref().unwrap().buf());
+        assert_eq!(&map, expected.diffmap_data().unwrap());
         let zero = scorer.score_into(&a, &mut map).unwrap();
         assert_eq!((zero.max_norm, zero.pnorm_3), (0.0, 0.0));
         assert!(map.iter().all(|&v| v == 0.0));

@@ -5,7 +5,7 @@
 //! perceptual quality scores.
 //!
 //! Requires mozjpeg/jpeg-decoder which don't compile on wasm32.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "imgref"))]
 
 mod common;
 
