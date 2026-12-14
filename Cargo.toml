@@ -28,6 +28,6 @@ rgb = "0.8.53"
 rayon = "1.12.0"
 
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
+zenpixels = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
