@@ -153,6 +153,9 @@ fn native_error(e: ButteraugliError, opts: EvalOpts<'_>) -> whereat::At<MetricEr
 fn controls(opts: EvalOpts<'_>) -> MetricResult<()> {
     opts.checkpoint()
         .map_err(|e| helpers::context(e, "butteraugli"))?;
+    if opts.skip_scores() && !opts.diagnostics() {
+        return Err(error(ErrorKind::InvalidConfig));
+    }
     helpers::validate_map_request(opts, [ButteraugliMetric::MAP_KEY])
         .map_err(|e| helpers::context(e, "butteraugli"))
 }
@@ -239,25 +242,21 @@ fn input<'a>(
     Ok(Input::Owned(planes, w, h))
 }
 struct Borrowed<'a> {
-    score: f64,
-    p3: f64,
+    scores: Option<(f64, f64)>,
     map: Option<MapView<'a>>,
 }
 impl Evaluation for Borrowed<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        [
-            Score::new(&SCORES[0], self.score),
-            Score::new(&SCORES[1], self.p3),
-        ]
-        .into_iter()
+        self.scores
+            .into_iter()
+            .flat_map(|(s, p)| [Score::new(&SCORES[0], s), Score::new(&SCORES[1], p)])
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         self.map.into_iter()
     }
 }
 fn lend(
-    s: f64,
-    p: f64,
+    scores: Option<(f64, f64)>,
     map: Option<PlaneView<'_, f32>>,
     consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
 ) -> MetricResult<()> {
@@ -268,18 +267,19 @@ fn lend(
                 .map_err(|e| helpers::context(e, "butteraugli"))
         })
         .transpose()?;
-    consumer(&EvaluationRef::new(&Borrowed {
-        score: s,
-        p3: p,
-        map,
-    }))
+    consumer(&EvaluationRef::new(&Borrowed { scores, map }))
 }
 fn own(
+    skip_scores: bool,
     run: impl FnOnce(&mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>) -> MetricResult<()>,
 ) -> MetricResult<helpers::Assessment> {
     let mut output = None;
     run(&mut |e| {
-        let mut values = helpers::reserved(2)?;
+        let mut values = if skip_scores {
+            Vec::new()
+        } else {
+            helpers::reserved(2)?
+        };
         e.visit_scores(|s| values.push(s.value));
         let mut maps = if e.map(ButteraugliMetric::MAP_KEY).is_some() {
             helpers::reserved(1)?
@@ -305,7 +305,11 @@ fn own(
                 m.grid,
             )?);
         }
-        output = Some(helpers::Assessment::new(&SCORES, values, maps)?);
+        output = Some(if values.is_empty() {
+            helpers::Assessment::from_maps(maps)?
+        } else {
+            helpers::Assessment::new(&SCORES, values, maps)?
+        });
         Ok(())
     })?;
     output.ok_or_else(|| error(ErrorKind::Internal))
@@ -333,8 +337,12 @@ fn check_map_request(query: &ResourceQuery<'_>) -> MetricResult<bool> {
     match query.map_request() {
         MapRequest::None => Ok(false),
         MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
+        MapRequest::NamedSet(ks) if ks.is_empty() || ks.iter().any(|k| k.is_empty()) => {
+            Err(error(ErrorKind::InvalidConfig))
+        }
         MapRequest::Native => Ok(true),
         MapRequest::Named(k) if k == ButteraugliMetric::MAP_KEY => Ok(true),
+        MapRequest::NamedSet(ks) if ks.iter().all(|&k| k == ButteraugliMetric::MAP_KEY) => Ok(true),
         _ => Err(error(ErrorKind::NoMap)),
     }
 }
@@ -666,7 +674,9 @@ impl WarmReference for PreparedButteraugli {
         )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
-        own(|f| self.with_evaluation(c, o, f))
+        own(o.skip_scores() && o.diagnostics(), |f| {
+            self.with_evaluation(c, o, f)
+        })
     }
     fn with_evaluation(
         &mut self,
@@ -685,12 +695,15 @@ impl WarmReference for PreparedButteraugli {
         }
         let input = input(c, o, self.reference.params())?;
         let reference = &self.reference;
+        let want_map = o.map_request().wants_key(ButteraugliMetric::MAP_KEY);
+        let skip_scores = o.skip_scores() && want_map;
         bounded(o, || {
             reference.compare_linear_planes_with_mode(
                 input.planes(),
-                o.diagnostics(),
+                want_map,
+                skip_scores,
                 o.pulse(),
-                |s, p, m| lend(s, p, m, f),
+                |scores, m| lend(scores, m, f),
             )
         })
         .map_err(|e| native_error(e, o))?
@@ -785,7 +798,9 @@ impl WarmReference for ButteraugliRegion<'_> {
         )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
-        own(|f| self.with_evaluation(c, o, f))
+        own(o.skip_scores() && o.diagnostics(), |f| {
+            self.with_evaluation(c, o, f)
+        })
     }
     fn with_evaluation(
         &mut self,
@@ -799,14 +814,17 @@ impl WarmReference for ButteraugliRegion<'_> {
         }
         let input = input(c, o, self.parent.params())?;
         let (parent, rect, scratch) = (self.parent, self.rect, &mut self.scratch);
+        let want_map = o.map_request().wants_key(ButteraugliMetric::MAP_KEY);
+        let skip_scores = o.skip_scores() && want_map;
         bounded(o, || {
             parent.compare_region_with_mode(
                 rect,
                 input.planes(),
                 scratch,
-                o.diagnostics(),
+                want_map,
+                skip_scores,
                 o.pulse(),
-                |s, p, m| lend(s, p, m, f),
+                |scores, m| lend(scores, m, f),
             )
         })
         .map_err(|e| native_error(e, o))?

@@ -829,3 +829,116 @@ fn declared_score_and_map_specs_match_zenpsy_0_1_1_metadata() {
     assert_eq!(region.score_specs(), scores);
     assert_eq!(region.map_specs(), maps);
 }
+
+#[test]
+fn named_set_and_skip_scores_preserve_bit_exact_diffmap() {
+    fn map_bits(e: &impl Evaluation) -> Vec<u32> {
+        let m = e.map(ButteraugliMetric::MAP_KEY).unwrap();
+        (0..m.values.height())
+            .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
+            .map(f32::to_bits)
+            .collect()
+    }
+    let (r, c, rc) = (pixels(33, 25, 0), pixels(33, 25, 3), pixels(17, 15, 5));
+    let (rf, cf, rcf) = (frame(&r, 33, 25), frame(&c, 33, 25), frame(&rc, 17, 15));
+    let keys = [ButteraugliMetric::MAP_KEY];
+    let spec = FrameSpec::packed(33, 25, formats::RGB8_SRGB.clone());
+
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let mut metric =
+            ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        let base = metric
+            .evaluate(
+                &rf,
+                &cf,
+                EvalOpts::new().with_map(ButteraugliMetric::MAP_KEY),
+            )
+            .unwrap();
+        let expected = map_bits(&base);
+        let named_set = metric
+            .evaluate(&rf, &cf, EvalOpts::new().with_maps(&keys))
+            .unwrap();
+        assert_eq!(values(&named_set), values(&base));
+        assert_eq!(map_bits(&named_set), expected);
+
+        let mut warm = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
+        for opts in [
+            EvalOpts::new().with_map_only(ButteraugliMetric::MAP_KEY),
+            EvalOpts::new().with_maps_only(&keys),
+            EvalOpts::new().with_native_map_only(),
+        ] {
+            let cold_mo = metric.evaluate(&rf, &cf, opts).unwrap();
+            assert_eq!(cold_mo.scores().count(), 0);
+            assert_eq!(map_bits(&cold_mo), expected);
+            let warm_mo = warm.evaluate(&cf, opts).unwrap();
+            assert_eq!(warm_mo.scores().count(), 0);
+            assert_eq!(map_bits(&warm_mo), expected);
+            warm.with_evaluation(&cf, opts, &mut |e| {
+                let mut n = 0;
+                e.visit_scores(|_| n += 1);
+                assert_eq!(n, 0);
+                let m = e.map(ButteraugliMetric::MAP_KEY).unwrap();
+                let got: Vec<u32> = (0..m.values.height())
+                    .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(got, expected);
+                Ok(())
+            })
+            .unwrap();
+        }
+        // Checked facade & region map-only parity.
+        let via_api =
+            zenpsy_api::score(&mut metric, &rf, &cf, EvalOpts::new().with_maps_only(&keys))
+                .unwrap();
+        assert_eq!(via_api.scores().count(), 0);
+        assert_eq!(map_bits(&via_api), expected);
+
+        let mut region = warm
+            .warm_region(PixelRect::new(2, 4, 17, 15), EvalOpts::new())
+            .unwrap();
+        let reg_base = region
+            .evaluate(&rcf, EvalOpts::new().with_native_map())
+            .unwrap();
+        let reg_mo = region
+            .evaluate(&rcf, EvalOpts::new().with_maps_only(&keys))
+            .unwrap();
+        assert_eq!(reg_mo.scores().count(), 0);
+        assert_eq!(map_bits(&reg_mo), map_bits(&reg_base));
+
+        // Resource planner accepts NamedSet and rejects invalid sets / unknown keys.
+        let p_named = plan_score(
+            &metric,
+            &ResourceQuery::new(spec.clone()).with_map(ButteraugliMetric::MAP_KEY),
+        )
+        .unwrap();
+        let p_set =
+            plan_score(&metric, &ResourceQuery::new(spec.clone()).with_maps(&keys)).unwrap();
+        assert_eq!(p_set.output(), p_named.output());
+        assert_eq!(
+            plan_score(&metric, &ResourceQuery::new(spec.clone()).with_maps(&[]))
+                .unwrap_err()
+                .error()
+                .kind(),
+            ErrorKind::InvalidConfig
+        );
+        assert_eq!(
+            plan_score(
+                &metric,
+                &ResourceQuery::new(spec.clone()).with_maps(&[ButteraugliMetric::MAP_KEY, "nope"])
+            )
+            .unwrap_err()
+            .error()
+            .kind(),
+            ErrorKind::NoMap
+        );
+        assert_eq!(
+            warm.evaluate(&cf, EvalOpts::new().with_skip_scores(true))
+                .err()
+                .unwrap()
+                .error()
+                .kind(),
+            ErrorKind::InvalidConfig
+        );
+    }
+}
