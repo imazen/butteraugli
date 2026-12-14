@@ -58,8 +58,12 @@ const EXACT_KERNEL_VEC_BYTES: u64 = 264;
 
 /// Maximum heap bytes of an `Assessment` score vector (`2 × (ScoreSpec, f64)` +
 /// transient `Vec<f64>` of length 2). Included in `eval_scratch` upper bounds
-/// only when tiny images (`w < 48`) have `row_buf < 176 B`.
-const SCORE_ASSESSMENT_SLACK_BYTES: u64 = 176;
+/// only on tiny images whose `row_buf` is smaller than this score metadata.
+#[cfg(feature = "zenpsy")]
+const SCORE_ASSESSMENT_SLACK_BYTES: u64 =
+    (2 * size_of::<(zenpsy_api::ScoreSpec, f64)>() + 16) as u64;
+#[cfg(not(feature = "zenpsy"))]
+const SCORE_ASSESSMENT_SLACK_BYTES: u64 = 256;
 
 /// Whether `blur_mirrored_5x5_stop` falls back to the transposing scalar kernel
 /// (`blur_mirrored_5x5_scalar`), which allocates a `height × width` temporary.
