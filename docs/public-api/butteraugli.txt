@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: butteraugli.txt 171 lines (supported surface) | butteraugli.features.txt 89 added (features: avx512,corpus-tests,iir-blur,imgref,jxl-xyb,linear-planes,rayon,zenpsy) | butteraugli.internal.txt 63 lines (82 hidden + 0 excluded-feature)
+# files: butteraugli.txt 170 lines (supported surface) | butteraugli.features.txt 89 added (features: avx512,corpus-tests,iir-blur,imgref,jxl-xyb,linear-planes,rayon,zenpsy) | butteraugli.internal.txt 61 lines (80 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -17,22 +17,21 @@
 #   inherent methods                          108
 #   struct fields                              15
 #   enum variants                               8
-#   re-exports                                  6
+#   re-exports                                  5
 #   trait roster entries (type × trait)        25
 #   auto-trait-complete types                   5
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                           75
+#   (root)                           74
 #   precompute                       88
 
-## items (161 lines)
+## items (160 lines)
 
 pub mod butteraugli
 pub use Img
 pub use ImgRef
 pub use ImgVec
-pub use RGB
 pub use RGB8
 pub use enough
 pub mod precompute

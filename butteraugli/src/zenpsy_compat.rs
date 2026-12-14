@@ -5,16 +5,28 @@ use crate::image::PlaneView;
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliReference, ButteraugliScratch};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapRequest, MapView,
-    MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId, MetricResult, OperationKind,
-    PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, Score,
-    ScoreSpec, WarmReference, helpers, validate_standard_rgb_spec, whereat,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapNormalization,
+    MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId,
+    MetricResult, OperationKind, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
+    ResourceQuery, Score, ScoreScale, ScoreSpec, SpatialPooling, WarmReference, helpers,
+    validate_standard_rgb_spec, whereat,
 };
 
-static MAX: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower).with_perfect(0.0);
-static P3: ScoreSpec = ScoreSpec::new("butteraugli_pnorm3", Direction::Lower).with_perfect(0.0);
-static MAP: ScoreSpec =
-    ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower).with_perfect(0.0);
+const MAX_SPEC: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_spatial_pooling(SpatialPooling::Max);
+const P3_SPEC: ScoreSpec = ScoreSpec::new("butteraugli_pnorm3", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_spatial_pooling(SpatialPooling::Lp(3));
+const MAP_SPEC: ScoreSpec = ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Max);
+static SCORES: [ScoreSpec; 2] = [MAX_SPEC, P3_SPEC];
+static MAPS: [ScoreSpec; 1] = [MAP_SPEC];
 
 /// Configured optional adapter; all preparation results own their reference cache.
 ///
@@ -233,7 +245,11 @@ struct Borrowed<'a> {
 }
 impl Evaluation for Borrowed<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        [Score::new(&MAX, self.score), Score::new(&P3, self.p3)].into_iter()
+        [
+            Score::new(&SCORES[0], self.score),
+            Score::new(&SCORES[1], self.p3),
+        ]
+        .into_iter()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         self.map.into_iter()
@@ -248,7 +264,7 @@ fn lend(
     let map = map
         .map(|m| -> MetricResult<MapView<'_>> {
             let (w, h) = (m.width() as u32, m.height() as u32);
-            MapView::from_f32_strided(&MAP, m.buf(), w, h, m.stride())
+            MapView::from_f32_strided(&MAPS[0], m.buf(), w, h, m.stride())
                 .map_err(|e| helpers::context(e, "butteraugli"))
         })
         .transpose()?;
@@ -281,13 +297,15 @@ fn own(
                         .map_err(|e| MetricError::from_located(ErrorKind::Internal, e))?,
                 );
             }
-            maps.push(helpers::MapData::new(MAP.clone(), data, (w, h), w, m.grid)?);
+            maps.push(helpers::MapData::new(
+                MAPS[0].clone(),
+                data,
+                (w, h),
+                w,
+                m.grid,
+            )?);
         }
-        output = Some(helpers::Assessment::new(
-            &[MAX.clone(), P3.clone()],
-            values,
-            maps,
-        )?);
+        output = Some(helpers::Assessment::new(&SCORES, values, maps)?);
         Ok(())
     })?;
     output.ok_or_else(|| error(ErrorKind::Internal))
@@ -546,8 +564,17 @@ impl Metric for ButteraugliMetric {
                     && self.params.numerics() != crate::Numerics::LibjxlExact,
             )
     }
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn primary_map_key(&self) -> Option<&str> {
         Some(Self::MAP_KEY)
+    }
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_closed_form(OperationKind::Evaluate, query, &self.params, None, None)
@@ -613,6 +640,12 @@ impl PrepareReference for ButteraugliMetric {
 }
 impl WarmReference for PreparedButteraugli {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -723,6 +756,12 @@ impl PrepareRegion for PreparedButteraugli {
 }
 impl WarmReference for ButteraugliRegion<'_> {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }

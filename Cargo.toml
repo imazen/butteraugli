@@ -26,11 +26,3 @@ colored = "3.1.1"
 imgref = "1.12.3"
 rgb = "0.8.53"
 rayon = "1.12.0"
-
-[patch.crates-io]
-# Staging patch pinning imazen/zenpixels `main` (includes PR #197 resource
-# planning and PR #199 map/cue semantics); remove once zenpsy-api /
-# zenpsy-testkit are published to crates.io.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "7359945fe9e7c9149488eb755d6dd2c994ceca80" }

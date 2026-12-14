@@ -303,6 +303,7 @@ fn shared_metric_prepared_and_region_contracts() {
             ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
         let p = profile((32, 32));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_metric(&mut metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_map_semantics(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_regions(&metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_resource_plan(&metric, &p));
@@ -787,4 +788,44 @@ fn exact_metric_id_never_reports_iir_blur_true() {
         .find(|(k, _)| k.as_ref() == "iir_blur")
         .map(|(_, v)| v.as_ref());
     assert_eq!(iir_entry, Some("false"));
+}
+
+#[test]
+fn declared_score_and_map_specs_match_zenpsy_0_1_1_metadata() {
+    let metric = ButteraugliMetric::default();
+    assert_eq!(metric.min_size(), Some((8, 8)));
+
+    let scores = metric.score_specs();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].key(), "butteraugli_max");
+    assert_eq!(scores[0].direction(), Direction::Lower);
+    assert_eq!(scores[0].perfect(), Some(0.0));
+    assert_eq!(scores[0].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(scores[0].spatial_pooling(), SpatialPooling::Max);
+    assert_eq!(scores[1].key(), "butteraugli_pnorm3");
+    assert_eq!(scores[1].direction(), Direction::Lower);
+    assert_eq!(scores[1].perfect(), Some(0.0));
+    assert_eq!(scores[1].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(scores[1].spatial_pooling(), SpatialPooling::Lp(3));
+
+    let maps = metric.map_specs();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].key(), ButteraugliMetric::MAP_KEY);
+    assert_eq!(maps[0].direction(), Direction::Lower);
+    assert_eq!(maps[0].perfect(), Some(0.0));
+    assert_eq!(maps[0].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(maps[0].map_normalization(), MapNormalization::Density);
+    assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Max);
+
+    let r = pixels(32, 32, 0);
+    let rf = frame(&r, 32, 32);
+    let warm = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
+    assert_eq!(warm.score_specs(), scores);
+    assert_eq!(warm.map_specs(), maps);
+
+    let region = warm
+        .warm_region(PixelRect::new(0, 0, 16, 16), EvalOpts::new())
+        .unwrap();
+    assert_eq!(region.score_specs(), scores);
+    assert_eq!(region.map_specs(), maps);
 }

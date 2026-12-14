@@ -96,7 +96,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpp-parit
 
 [dependencies]
 how-far = { version = "0.1.0", default-features = false }
-zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
+zenpsy-api = { version = "0.1.1", default-features = false, features = ["implementer-helpers"], optional = true }
 archmage.workspace = true
 magetypes.workspace = true
 imgref = { workspace = true, optional = true }
@@ -110,7 +110,7 @@ enough = "0.4.5"
 # For local C++ parity testing, add jpegli-internals-sys to .cargo/config.toml
 
 [dev-dependencies]
-zenpsy-testkit = "0.1.0"
+zenpsy-testkit = "0.1.1"
 # For the README/examples CMS color conversion example only (never a runtime dep).
 zenpixels-convert = { version = "0.6.1", features = ["cms-lcms"] }
 # Exercise scalar and all available SIMD paths in numerics parity tests.
