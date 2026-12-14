@@ -303,9 +303,171 @@ fn shared_metric_prepared_and_region_contracts() {
             ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
         let p = profile((32, 32));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_metric(&mut metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_map_semantics(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_regions(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_resource_plan(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared_resource_plan(
+            &metric, &p,
+        ));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_region_resource_plan(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_erased_resource_plan(
+            &zenpsy_api::Erased::new(metric),
+            &p,
+        ));
     }
+}
+
+#[test]
+fn butteraugli_resource_plan_honors_single_res_numerics_layout_and_maps() {
+    use zenpsy_api::OutputDelivery;
+    use zenpsy_api::zenpixels::{ColorSpace, PlaneFormat, PlaneRole, SampleType};
+
+    let planar = FrameSpec::planar(
+        256,
+        192,
+        &[
+            PlaneFormat::new(PlaneRole::R, SampleType::F32),
+            PlaneFormat::new(PlaneRole::G, SampleType::F32),
+            PlaneFormat::new(PlaneRole::B, SampleType::F32),
+        ],
+    )
+    .with_color(ColorSpace::LINEAR_SRGB);
+    let packed = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
+
+    let multi = ButteraugliMetric::default();
+    let single =
+        ButteraugliMetric::with_params(ButteraugliParams::default().with_single_resolution(true));
+    let exact = ButteraugliMetric::with_params(
+        ButteraugliParams::default().with_numerics(Numerics::LibjxlExact),
+    );
+
+    let p_multi = plan_prepare(&multi, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_single = plan_prepare(&single, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_exact = plan_prepare(&exact, &ResourceQuery::new(planar.clone())).unwrap();
+    let p_packed = plan_prepare(&multi, &ResourceQuery::new(packed)).unwrap();
+
+    // single_resolution drops the half-res pyramid level.
+    assert!(
+        p_single.retained().host().estimate_bytes().unwrap()
+            < p_multi.retained().host().estimate_bytes().unwrap()
+    );
+    // LibjxlExact charges extra half-res / FIR scratch in prepare_peak.
+    assert!(
+        p_exact.prepare_peak().host().upper_bound_bytes().unwrap()
+            > p_multi.prepare_peak().host().upper_bound_bytes().unwrap()
+    );
+    // Packed RGB8 adds unpack scratch on top of zero-copy linear planar.
+    assert!(
+        p_packed.prepare_peak().host().estimate_bytes().unwrap()
+            > p_multi.prepare_peak().host().estimate_bytes().unwrap()
+    );
+
+    // Exact retained bytes match `reference_memory` and include `estimated_reference_bytes`.
+    let ret_multi = p_multi.retained().host();
+    assert!(matches!(ret_multi, MemoryAmount::Exact(_)));
+    assert_eq!(
+        ret_multi.estimate_bytes(),
+        multi.reference_memory(256, 192).map(|m| m.persistent_bytes)
+    );
+    assert!(
+        ret_multi.estimate_bytes().unwrap()
+            > ButteraugliReference::estimated_reference_bytes(256, 192, multi.params()) as u64
+    );
+
+    // Owned vs lending map output accounting (exact Assessment heap bytes).
+    let score_owned = plan_score(&multi, &ResourceQuery::new(planar.clone())).unwrap();
+    let map_owned = plan_score(
+        &multi,
+        &ResourceQuery::new(planar.clone()).with_map(ButteraugliMetric::MAP_KEY),
+    )
+    .unwrap();
+    let map_lend = plan_score(
+        &multi,
+        &ResourceQuery::new(planar.clone())
+            .with_map(ButteraugliMetric::MAP_KEY)
+            .with_delivery(OutputDelivery::Lending),
+    )
+    .unwrap();
+    let score_overhead = (2 * size_of::<(ScoreSpec, f64)>()) as u64;
+    let map_overhead = score_overhead + size_of::<helpers::MapData>() as u64;
+    assert_eq!(
+        score_owned.output().host(),
+        MemoryAmount::exact(score_overhead)
+    );
+    assert_eq!(
+        map_owned.output().host(),
+        MemoryAmount::exact(256 * 192 * 4 + map_overhead)
+    );
+    assert_eq!(map_lend.output().host(), MemoryAmount::exact(0));
+
+    // Banded planar cannot be borrowed zero-copy and adds unpack scratch.
+    let banded = planar.clone().with_storage(StorageKind::Banded);
+    let p_banded = plan_prepare(&multi, &ResourceQuery::new(banded)).unwrap();
+    assert!(
+        p_banded.prepare_peak().host().estimate_bytes().unwrap()
+            > p_multi.prepare_peak().host().estimate_bytes().unwrap()
+    );
+
+    // Explicit scratch_cache_bytes tightens (0) or expands (512 MiB at 4K where
+    // the 256 MiB auto cap binds) eval_scratch relative to automatic sizing.
+    let tight =
+        ButteraugliMetric::with_params(ButteraugliParams::default().with_scratch_cache_bytes(0));
+    let large = ButteraugliMetric::with_params(
+        ButteraugliParams::default().with_scratch_cache_bytes(512 * 1024 * 1024),
+    );
+    let q_512 = ResourceQuery::new(FrameSpec::packed(512, 384, formats::RGB8_SRGB.clone()));
+    let s_tight = plan_score(&tight, &q_512).unwrap();
+    let s_auto = plan_score(&multi, &q_512).unwrap();
+    assert!(
+        s_tight.eval_scratch().host().estimate_bytes().unwrap()
+            < s_auto.eval_scratch().host().estimate_bytes().unwrap()
+    );
+    let q_8k = ResourceQuery::new(FrameSpec::packed(7680, 4320, formats::RGB8_SRGB.clone()));
+    let s_8k_auto = plan_score(&multi, &q_8k).unwrap();
+    let s_8k_large = plan_score(&large, &q_8k).unwrap();
+    assert!(
+        s_8k_large
+            .eval_scratch()
+            .host()
+            .upper_bound_bytes()
+            .unwrap()
+            > s_8k_auto.eval_scratch().host().upper_bound_bytes().unwrap()
+    );
+
+    // Planner agrees with ButteraugliReference::estimated_planar_peak_bytes
+    // (one source of truth): combined planar prepare+eval bound <= admission peak.
+    let q_1080 = ResourceQuery::new(planar.with_size(1920, 1080));
+    let prep_1080 = plan_prepare(&multi, &q_1080).unwrap();
+    let cold_1080 = plan_score(&multi, &q_1080).unwrap();
+    let admission_1080 =
+        ButteraugliReference::estimated_planar_peak_bytes(1920, 1080, multi.params()).unwrap()
+            as u64;
+    assert!(prep_1080.prepare_peak().host().upper_bound_bytes().unwrap() <= admission_1080);
+    assert!(cold_1080.eval_scratch().host().upper_bound_bytes().unwrap() <= admission_1080);
+
+    // Regions inherit parent half-resolution scale even when region dims < 15,
+    // and report exact 0 prepare_peak / retained.
+    let r64 = pixels(64, 64, 0);
+    let parent_multi = prepare_reference(&multi, &frame(&r64, 64, 64), EvalOpts::new()).unwrap();
+    let parent_single = prepare_reference(&single, &frame(&r64, 64, 64), EvalOpts::new()).unwrap();
+    let rect8 = PixelRect::new(0, 0, 8, 8);
+    let rplan = parent_multi
+        .plan_region(rect8, &ResourceQuery::new(parent_multi.bound_frame_spec()))
+        .unwrap();
+    assert_eq!(rplan.prepare_peak().host(), MemoryAmount::exact(0));
+    assert_eq!(rplan.retained().host(), MemoryAmount::exact(0));
+    let reg_multi = parent_multi.prepare_region(rect8, EvalOpts::new()).unwrap();
+    let reg_single = parent_single
+        .prepare_region(rect8, EvalOpts::new())
+        .unwrap();
+    let rq8 = ResourceQuery::new(reg_multi.bound_frame_spec());
+    let re_multi = reg_multi.plan_score(&rq8).unwrap();
+    let re_single = reg_single.plan_score(&rq8).unwrap();
+    assert!(
+        re_multi.eval_scratch().host().estimate_bytes().unwrap()
+            > re_single.eval_scratch().host().estimate_bytes().unwrap()
+    );
 }
 
 #[test]
@@ -626,4 +788,44 @@ fn exact_metric_id_never_reports_iir_blur_true() {
         .find(|(k, _)| k.as_ref() == "iir_blur")
         .map(|(_, v)| v.as_ref());
     assert_eq!(iir_entry, Some("false"));
+}
+
+#[test]
+fn declared_score_and_map_specs_match_zenpsy_0_1_1_metadata() {
+    let metric = ButteraugliMetric::default();
+    assert_eq!(metric.min_size(), Some((8, 8)));
+
+    let scores = metric.score_specs();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].key(), "butteraugli_max");
+    assert_eq!(scores[0].direction(), Direction::Lower);
+    assert_eq!(scores[0].perfect(), Some(0.0));
+    assert_eq!(scores[0].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(scores[0].spatial_pooling(), SpatialPooling::Max);
+    assert_eq!(scores[1].key(), "butteraugli_pnorm3");
+    assert_eq!(scores[1].direction(), Direction::Lower);
+    assert_eq!(scores[1].perfect(), Some(0.0));
+    assert_eq!(scores[1].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(scores[1].spatial_pooling(), SpatialPooling::Lp(3));
+
+    let maps = metric.map_specs();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].key(), ButteraugliMetric::MAP_KEY);
+    assert_eq!(maps[0].direction(), Direction::Lower);
+    assert_eq!(maps[0].perfect(), Some(0.0));
+    assert_eq!(maps[0].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(maps[0].map_normalization(), MapNormalization::Density);
+    assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Max);
+
+    let r = pixels(32, 32, 0);
+    let rf = frame(&r, 32, 32);
+    let warm = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
+    assert_eq!(warm.score_specs(), scores);
+    assert_eq!(warm.map_specs(), maps);
+
+    let region = warm
+        .warm_region(PixelRect::new(0, 0, 16, 16), EvalOpts::new())
+        .unwrap();
+    assert_eq!(region.score_specs(), scores);
+    assert_eq!(region.map_specs(), maps);
 }

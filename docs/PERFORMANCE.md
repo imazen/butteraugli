@@ -82,13 +82,26 @@ not persistent reference data, active scratch, inputs, outputs, or allocator
 bookkeeping. Budget each concurrent reference separately. Use:
 
 - `ButteraugliReference::estimated_reference_bytes(w, h, &params)` for a-priori
-  reference precompute size.
+  reference precompute size (`12` aligned planes per active scale).
 - `ButteraugliReference::estimated_planar_peak_bytes(w, h, &params)` for planar
-  admission accounting.
+  admission accounting (computed from the same closed-form per-phase model as
+  the optional `zenpsy` resource planner: `plan_prepare` / `plan_score`).
 - `reference.precompute_bytes()` and `reference.memory_bytes()` to inspect
   retained storage on a live reference.
 - `reference.shrink_to_fit()` to release idle scratch between batches and
   `reference.drop_strip_source()` when no strip comparisons will follow.
+
+Closed-form host-heap footprint for default multi-resolution `Numerics::Fast`
+with zero-copy linear planar `f32` inputs (automatic scratch cache, ≤256 MiB;
+packed `RGB8`/`RGBF32` inputs add `12 B/px` live unpack scratch, and
+`single_resolution(true)` drops the ~25% half-scale level):
+
+| Image | Retained ref | Prepare peak (1T / par est–bnd) | Warm eval scratch (1T / par est–bnd) | Planar admission peak |
+|---|:-:|:-:|:-:|:-:|
+| 512×512 | 15.6 MiB | 17.4 / 16.6–17.4 MiB | 21.5 / 27.6–29.6 MiB | 54.1 MiB |
+| 1920×1080 | 118.7 MiB | 128.5 / 134.5–136.5 MiB | 158.4 / 208.6–219.8 MiB | 414.3 MiB |
+| 3840×2160 | 476.2 MiB | 515.9 / 539.7–555.6 MiB | 635.2 / 834.6–875.9 MiB | 1352.1 MiB |
+| 4096×4096 | 964.5 MiB | 1076.9 / 1093.0–1157.3 MiB | 1300.9 / 1494.0–1818.2 MiB | 2782.7 MiB |
 
 See [`benchmarks/cache_tuning_2026-10-12.md`](../benchmarks/cache_tuning_2026-10-12.md)
 for the cache-tuning record and

@@ -5,15 +5,28 @@ use crate::image::PlaneView;
 use crate::{ButteraugliError, ButteraugliParams, ButteraugliReference, ButteraugliScratch};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapView, Metric,
-    MetricError, MetricId, MetricResult, PrepareReference, PrepareRegion, ReferenceMemory, Score,
-    ScoreSpec, WarmReference, helpers, whereat,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapNormalization,
+    MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId,
+    MetricResult, OperationKind, PrepareReference, PrepareRegion, ReferenceMemory, ResourcePlan,
+    ResourceQuery, Score, ScoreScale, ScoreSpec, SpatialPooling, WarmReference, helpers,
+    validate_standard_rgb_spec, whereat,
 };
 
-static MAX: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower).with_perfect(0.0);
-static P3: ScoreSpec = ScoreSpec::new("butteraugli_pnorm3", Direction::Lower).with_perfect(0.0);
-static MAP: ScoreSpec =
-    ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower).with_perfect(0.0);
+const MAX_SPEC: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_spatial_pooling(SpatialPooling::Max);
+const P3_SPEC: ScoreSpec = ScoreSpec::new("butteraugli_pnorm3", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_spatial_pooling(SpatialPooling::Lp(3));
+const MAP_SPEC: ScoreSpec = ScoreSpec::new(ButteraugliMetric::MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Max);
+static SCORES: [ScoreSpec; 2] = [MAX_SPEC, P3_SPEC];
+static MAPS: [ScoreSpec; 1] = [MAP_SPEC];
 
 /// Configured optional adapter; all preparation results own their reference cache.
 ///
@@ -232,7 +245,11 @@ struct Borrowed<'a> {
 }
 impl Evaluation for Borrowed<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        [Score::new(&MAX, self.score), Score::new(&P3, self.p3)].into_iter()
+        [
+            Score::new(&SCORES[0], self.score),
+            Score::new(&SCORES[1], self.p3),
+        ]
+        .into_iter()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         self.map.into_iter()
@@ -247,7 +264,7 @@ fn lend(
     let map = map
         .map(|m| -> MetricResult<MapView<'_>> {
             let (w, h) = (m.width() as u32, m.height() as u32);
-            MapView::from_f32_strided(&MAP, m.buf(), w, h, m.stride())
+            MapView::from_f32_strided(&MAPS[0], m.buf(), w, h, m.stride())
                 .map_err(|e| helpers::context(e, "butteraugli"))
         })
         .transpose()?;
@@ -262,9 +279,13 @@ fn own(
 ) -> MetricResult<helpers::Assessment> {
     let mut output = None;
     run(&mut |e| {
-        let mut values = Vec::new();
+        let mut values = helpers::reserved(2)?;
         e.visit_scores(|s| values.push(s.value));
-        let mut maps = Vec::new();
+        let mut maps = if e.map(ButteraugliMetric::MAP_KEY).is_some() {
+            helpers::reserved(1)?
+        } else {
+            Vec::new()
+        };
         if let Some(m) = e.map(ButteraugliMetric::MAP_KEY) {
             let plane = m.values;
             let (w, h) = (plane.width() as usize, plane.height() as usize);
@@ -276,17 +297,255 @@ fn own(
                         .map_err(|e| MetricError::from_located(ErrorKind::Internal, e))?,
                 );
             }
-            maps.push(helpers::MapData::new(MAP.clone(), data, (w, h), w, m.grid)?);
+            maps.push(helpers::MapData::new(
+                MAPS[0].clone(),
+                data,
+                (w, h),
+                w,
+                m.grid,
+            )?);
         }
-        output = Some(helpers::Assessment::new(
-            &[MAX.clone(), P3.clone()],
-            values,
-            maps,
-        )?);
+        output = Some(helpers::Assessment::new(&SCORES, values, maps)?);
         Ok(())
     })?;
     output.ok_or_else(|| error(ErrorKind::Internal))
 }
+
+fn wall_ns_per_px(params: &ButteraugliParams) -> (u32, u32) {
+    let exact = params.numerics() == crate::Numerics::LibjxlExact;
+    match (params.single_resolution(), exact) {
+        (false, false) => (31, 43),
+        (false, true) => (60, 82),
+        (true, false) => (22, 31),
+        (true, true) => (47, 64),
+    }
+}
+
+fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
+    let ms = (px as u128)
+        .saturating_mul(ns_per_px as u128)
+        .div_ceil(1_000_000)
+        .max(1);
+    ms.min(u64::MAX as u128) as u64
+}
+
+fn check_map_request(query: &ResourceQuery<'_>) -> MetricResult<bool> {
+    match query.map_request() {
+        MapRequest::None => Ok(false),
+        MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
+        MapRequest::Native => Ok(true),
+        MapRequest::Named(k) if k == ButteraugliMetric::MAP_KEY => Ok(true),
+        _ => Err(error(ErrorKind::NoMap)),
+    }
+}
+
+fn check_dims(w: u32, h: u32, query: &ResourceQuery<'_>) -> MetricResult<u64> {
+    if w == 0 || h == 0 {
+        return Err(error(ErrorKind::InvalidInput));
+    }
+    if w < 8 || h < 8 {
+        return Err(error(ErrorKind::TooSmall));
+    }
+    let px = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| error(ErrorKind::Resource))?;
+    if query.max_pixels().is_some_and(|cap| px > cap) {
+        return Err(error(ErrorKind::Resource));
+    }
+    Ok(px)
+}
+
+fn context_init_footprint() -> MemoryFootprint {
+    let (est, bnd, exact) = crate::plan::context_init_bytes();
+    let amt = if exact {
+        MemoryAmount::exact(est)
+    } else {
+        MemoryAmount::bounded(est, bnd)
+    };
+    MemoryFootprint::host_only(amt)
+}
+
+fn add_unpack(
+    pipeline: MemoryAmount,
+    spec: &zenpsy_api::FrameSpec,
+    warm_pool_cap: Option<u64>,
+) -> MetricResult<MemoryAmount> {
+    let (live, extract_peak) =
+        crate::plan::unpack_bytes(spec).ok_or_else(|| error(ErrorKind::Resource))?;
+    if live == 0 {
+        return Ok(pipeline);
+    }
+    let extract_tmp = extract_peak.saturating_sub(live);
+    let live_amt = MemoryAmount::exact(live);
+    let peak_amt = MemoryAmount::exact(extract_peak);
+    let base = pipeline.saturating_add(live_amt).max_envelope(peak_amt);
+    let Some(pool_cap) = warm_pool_cap else {
+        return Ok(base);
+    };
+    if pool_cap == 0 || extract_tmp == 0 {
+        return Ok(base);
+    }
+    // On repeated warm evaluations (`warm2`), `extract_rgb` runs before the
+    // pipeline draws buffers from the already-populated scratch pool, so up to
+    // `min(pipeline, pool_cap) + live + extract_tmp` bytes are live at once.
+    let (Some(p_est), Some(p_bnd)) = (pipeline.estimate_bytes(), pipeline.upper_bound_bytes())
+    else {
+        return Ok(base);
+    };
+    let w1_est = p_est.saturating_add(live).max(extract_peak);
+    let w2_est = p_est
+        .min(pool_cap)
+        .saturating_add(live)
+        .saturating_add(extract_tmp);
+    let est = if w2_est > w1_est {
+        w1_est.saturating_add((w2_est - w1_est) / 2)
+    } else {
+        w1_est
+    };
+    let w1_bnd = p_bnd.saturating_add(live).max(extract_peak);
+    let w2_bnd = p_bnd
+        .min(pool_cap)
+        .saturating_add(live)
+        .saturating_add(extract_tmp);
+    let bnd = w1_bnd.max(w2_bnd).max(est);
+    Ok(MemoryAmount::bounded(est, bnd))
+}
+
+fn plan_closed_form(
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    params: &ButteraugliParams,
+    bound_size: Option<(u32, u32)>,
+    region_parent: Option<(u32, u32, bool)>,
+) -> MetricResult<ResourcePlan> {
+    let tag = |e: whereat::At<MetricError>| helpers::context(e, "butteraugli");
+    let want_map = check_map_request(query)?;
+    let (est_t, bnd_t) = crate::plan::resolve_threads(query.max_threads());
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let (prep_ns, eval_ns) = wall_ns_per_px(params);
+
+    match op {
+        OperationKind::PrepareRegion { region } => {
+            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
+            let _ = check_dims(region.width, region.height, query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            // Regions borrow parent planes zero-copy and allocate 0 heap bytes
+            // during `warm_region`.
+            Ok(ResourcePlan::modeled(op))
+        }
+        OperationKind::PrepareReference => {
+            let r = query.reference();
+            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            let px = check_dims(r.width(), r.height(), query)?;
+            let geom =
+                crate::plan::FrameGeom::whole(u64::from(r.width()), u64::from(r.height()), params)
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+            let ret = geom
+                .retained_bytes()
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let (pp_est, pp_bnd, pp_exact) = geom
+                .prepare_peak_planar(est_t, bnd_t)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let pp_amt = if pp_exact {
+                MemoryAmount::exact(pp_est)
+            } else {
+                MemoryAmount::bounded(pp_est, pp_bnd)
+            };
+            let prep = add_unpack(pp_amt, r, None)?.max_envelope(MemoryAmount::exact(ret));
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(context_init_footprint())
+                .with_prepare_peak(MemoryFootprint::host_only(prep))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_max_scaling_threads(bnd_t)
+                .with_wall_ms(wall_ms(px, prep_ns)))
+        }
+        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+            let c = query.effective_candidate();
+            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            let px = check_dims(c.width(), c.height(), query)?;
+            if bound_size.is_some_and(|bs| bs != c.size()) {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let is_region = matches!(op, OperationKind::WarmRegionEvaluate { .. });
+            let geom = match region_parent {
+                Some((ow, oh, parent_has_half)) => crate::plan::FrameGeom::region(
+                    u64::from(c.width()),
+                    u64::from(c.height()),
+                    parent_has_half,
+                    u64::from(ow),
+                    u64::from(oh),
+                    params,
+                ),
+                None => crate::plan::FrameGeom::whole(
+                    u64::from(c.width()),
+                    u64::from(c.height()),
+                    params,
+                ),
+            }
+            .ok_or_else(|| error(ErrorKind::Resource))?;
+            let (s_est, s_bnd) = geom
+                .warm_eval_scratch_planar(est_t, bnd_t, want_map, is_region)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let scratch = add_unpack(
+                MemoryAmount::bounded(s_est, s_bnd),
+                c,
+                Some(geom.pool_cap()),
+            )?;
+            let out = crate::plan::owned_output_bytes(px, want_map, query.delivery())
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(scratch))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(bnd_t)
+                .with_wall_ms(wall_ms(px, eval_ns)))
+        }
+        OperationKind::Evaluate => {
+            let (r, c) = (query.reference(), query.effective_candidate());
+            validate_standard_rgb_spec(r, (8, 8)).map_err(tag)?;
+            validate_standard_rgb_spec(c, (8, 8)).map_err(tag)?;
+            let px = check_dims(r.width(), r.height(), query)?;
+            if r.size() != c.size() {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let geom =
+                crate::plan::FrameGeom::whole(u64::from(r.width()), u64::from(r.height()), params)
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+            let ret = geom
+                .retained_bytes()
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let (pp_est, pp_bnd, pp_exact) = geom
+                .prepare_peak_planar(est_t, bnd_t)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let pp_amt = if pp_exact {
+                MemoryAmount::exact(pp_est)
+            } else {
+                MemoryAmount::bounded(pp_est, pp_bnd)
+            };
+            let prep = add_unpack(pp_amt, r, None)?.max_envelope(MemoryAmount::exact(ret));
+            let (s_est, s_bnd) = geom
+                .warm_eval_scratch_planar(est_t, bnd_t, want_map, false)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let warm_s = add_unpack(MemoryAmount::bounded(s_est, s_bnd), c, None)?;
+            let cold_s = prep.max_envelope(MemoryAmount::exact(ret).saturating_add(warm_s));
+            let out = crate::plan::owned_output_bytes(px, want_map, query.delivery())
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(context_init_footprint())
+                .with_eval_scratch(MemoryFootprint::host_only(cold_s))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(bnd_t)
+                .with_wall_ms(wall_ms(px, prep_ns.saturating_add(eval_ns))))
+        }
+        _ => Err(error(ErrorKind::UnsupportedRequest)),
+    }
+}
+
 impl Metric for ButteraugliMetric {
     type Output = helpers::Assessment;
     fn id(&self) -> MetricId {
@@ -305,8 +564,20 @@ impl Metric for ButteraugliMetric {
                     && self.params.numerics() != crate::Numerics::LibjxlExact,
             )
     }
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn primary_map_key(&self) -> Option<&str> {
         Some(Self::MAP_KEY)
+    }
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
+    }
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(OperationKind::Evaluate, query, &self.params, None, None)
     }
     fn evaluate(
         &mut self,
@@ -335,28 +606,23 @@ impl Metric for ButteraugliMetric {
 impl PrepareReference for ButteraugliMetric {
     type Prepared = PreparedButteraugli;
     fn reference_memory(&self, w: u32, h: u32) -> Option<ReferenceMemory> {
-        let (w, h) = (w as usize, h as usize);
         if w < 8 || h < 8 {
             return None;
         }
-        // Check the native padded geometry before using its payload estimate.
-        ButteraugliReference::estimated_planar_peak_bytes(w, h, &self.params)?;
-        let payload = ButteraugliReference::estimated_reference_bytes(w, h, &self.params);
-        let scales = 1 + usize::from(
-            !self.params.single_resolution()
-                && w >= crate::diff::MIN_SIZE_FOR_SUBSAMPLE
-                && h >= crate::diff::MIN_SIZE_FOR_SUBSAMPLE,
-        );
-        // Arc<Vec<f32>> stores the Vec header and two reference counters in
-        // addition to payload. Include the configured pool descriptor reserve
-        // and wrapper; allocator bookkeeping remains allocator-dependent.
-        let overhead = scales * 12 * (size_of::<Vec<f32>>() + 2 * size_of::<usize>())
-            + crate::image::MAX_CONFIGURED_POOL_BUFFERS * size_of::<Vec<f32>>()
-            + size_of::<PreparedButteraugli>();
-        Some(ReferenceMemory::new(
-            payload.checked_add(overhead)? as u64,
+        // Validate native geometry and report the exact persistent heap bytes
+        // matching `plan_prepare().retained()`.
+        let geom = crate::plan::FrameGeom::whole(u64::from(w), u64::from(h), &self.params)?;
+        let retained = geom.retained_bytes()?;
+        Some(ReferenceMemory::new(retained, None))
+    }
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_closed_form(
+            OperationKind::PrepareReference,
+            query,
+            &self.params,
             None,
-        ))
+            None,
+        )
     }
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         let input = input(r, o, &self.params)?;
@@ -374,11 +640,30 @@ impl PrepareReference for ButteraugliMetric {
 }
 impl WarmReference for PreparedButteraugli {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.reference.shrink_to_fit();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h) = (
+            self.reference.width() as u32,
+            self.reference.height() as u32,
+        );
+        plan_closed_form(
+            OperationKind::WarmEvaluate,
+            query,
+            self.reference.params(),
+            Some((w, h)),
+            None,
+        )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         own(|f| self.with_evaluation(c, o, f))
@@ -416,6 +701,31 @@ impl PrepareRegion for PreparedButteraugli {
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
         Some(ReferenceMemory::new(0, None))
     }
+    fn plan_region(&self, r: PixelRect, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (pw, ph) = (
+            self.reference.width() as u32,
+            self.reference.height() as u32,
+        );
+        let plan = plan_closed_form(
+            OperationKind::PrepareRegion { region: r },
+            query,
+            self.reference.params(),
+            Some((pw, ph)),
+            None,
+        )?;
+        let rect = (
+            r.x as usize,
+            r.y as usize,
+            r.width as usize,
+            r.height as usize,
+        );
+        self.reference.validate_region(rect).map_err(|e| {
+            whereat::at(
+                MetricError::from_detail(ErrorKind::InvalidInput, e).with_metric("butteraugli"),
+            )
+        })?;
+        Ok(plan)
+    }
     fn warm_region<'a>(&'a self, r: PixelRect, o: EvalOpts<'_>) -> MetricResult<Self::Region<'a>> {
         controls(o)?;
         if o.max_pixels()
@@ -446,11 +756,33 @@ impl PrepareRegion for PreparedButteraugli {
 }
 impl WarmReference for ButteraugliRegion<'_> {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.scratch.clear();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (rx, ry, w, h) = self.rect;
+        let region = PixelRect::new(rx as u32, ry as u32, w as u32, h as u32);
+        let parent_ctx = (
+            self.parent.width() as u32,
+            self.parent.height() as u32,
+            self.parent.has_half(),
+        );
+        plan_closed_form(
+            OperationKind::WarmRegionEvaluate { region },
+            query,
+            self.parent.params(),
+            Some((w as u32, h as u32)),
+            Some(parent_ctx),
+        )
     }
     fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         own(|f| self.with_evaluation(c, o, f))
