@@ -1054,8 +1054,12 @@ pub(crate) fn compare_reference_with<T>(
         params,
         pool,
         want_diffmap,
+        false,
         &how_far::StopOnly::borrowed(stop),
-        consume,
+        |scores, map| {
+            let (s, p) = scores.expect("requested scores");
+            consume(s, p, map)
+        },
     )
 }
 
@@ -1068,8 +1072,9 @@ pub(crate) fn compare_reference_with_pulse<T>(
     params: &ButteraugliParams,
     pool: &BufferPool,
     want_diffmap: bool,
+    skip_scores: bool,
     pulse: &dyn how_far::Pulse,
-    consume: impl FnOnce(f64, f64, Option<crate::image::PlaneView<'_, f32>>) -> T,
+    consume: impl FnOnce(Option<(f64, f64)>, Option<crate::image::PlaneView<'_, f32>>) -> T,
 ) -> Result<T, ButteraugliError> {
     let w = reference.width();
     let h = reference.height();
@@ -1137,7 +1142,7 @@ pub(crate) fn compare_reference_with_pulse<T>(
                 return Err(ButteraugliError::NonFiniteResult);
             }
             stop.check().map_err(ButteraugliError::Cancelled)?;
-            return Ok(consume(score, pnorm_3, None));
+            return Ok(consume(Some((score, pnorm_3)), None));
         }
 
         let dm_res = compare_psycho(
@@ -1186,15 +1191,20 @@ pub(crate) fn compare_reference_with_pulse<T>(
             merge(&sub, &mut dm);
             sub.recycle(pool);
         }
-        let (score, pnorm_3) = crate::diff::compute_score_from_diffmap(&dm);
+        let scores = if skip_scores {
+            None
+        } else {
+            let (score, pnorm_3) = crate::diff::compute_score_from_diffmap(&dm);
+            if !score.is_finite() || !pnorm_3.is_finite() {
+                dm.recycle(pool);
+                return Err(ButteraugliError::NonFiniteResult);
+            }
+            Some((score, pnorm_3))
+        };
         let dm = crate::image::PooledImageF::wrap(dm, pool);
-        if !score.is_finite() || !pnorm_3.is_finite() {
-            return Err(ButteraugliError::NonFiniteResult);
-        }
         stop.check().map_err(ButteraugliError::Cancelled)?;
         Ok(consume(
-            score,
-            pnorm_3,
+            scores,
             Some(crate::image::PlaneView::new_stride(
                 dm.data(),
                 w,

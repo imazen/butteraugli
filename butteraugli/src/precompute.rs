@@ -815,8 +815,12 @@ impl ButteraugliReference {
             planes.map(PlaneView::from_imgref),
             scratch,
             true,
+            false,
             pulse,
-            |s, p, m| consume(s, p, m.expect("requested map").into_imgref()),
+            |scores, m| {
+                let (s, p) = scores.expect("requested scores");
+                consume(s, p, m.expect("requested map").into_imgref())
+            },
         )
     }
 
@@ -835,8 +839,12 @@ impl ButteraugliReference {
             planes.map(PlaneView::from_imgref),
             scratch,
             want_map,
+            false,
             &how_far::StopOnly::borrowed(stop),
-            |s, p, m| consume(s, p, m.map(PlaneView::into_imgref)),
+            |scores, m| {
+                let (s, p) = scores.expect("requested scores");
+                consume(s, p, m.map(PlaneView::into_imgref))
+            },
         )
     }
 
@@ -847,8 +855,9 @@ impl ButteraugliReference {
         planes: [PlaneView<'_, f32>; 3],
         scratch: &mut ButteraugliScratch,
         want_map: bool,
+        skip_scores: bool,
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, Option<PlaneView<'_, f32>>) -> T,
+        consume: impl FnOnce(Option<(f64, f64)>, Option<PlaneView<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
         pulse.check().map_err(ButteraugliError::Cancelled)?;
         self.validate_region(rect)?;
@@ -892,7 +901,7 @@ impl ButteraugliReference {
             scratch,
         };
         loan.region
-            .compare_linear_planes_with_mode(planes, want_map, pulse, consume)
+            .compare_linear_planes_with_mode(planes, want_map, skip_scores, pulse, consume)
     }
 
     /// Prepare standardized JXL XYB directly through raw Butteraugli absorbances.
@@ -1887,8 +1896,12 @@ impl ButteraugliReference {
         self.compare_linear_planes_with_mode(
             planes.map(PlaneView::from_imgref),
             true,
+            false,
             pulse,
-            |s, p, m| consume(s, p, m.expect("requested map").into_imgref()),
+            |scores, m| {
+                let (s, p) = scores.expect("requested scores");
+                consume(s, p, m.expect("requested map").into_imgref())
+            },
         )
     }
 
@@ -1897,21 +1910,25 @@ impl ButteraugliReference {
         &self,
         planes: [PlaneView<'_, f32>; 3],
         want_diffmap: bool,
+        skip_scores: bool,
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, Option<PlaneView<'_, f32>>) -> T,
+        consume: impl FnOnce(Option<(f64, f64)>, Option<PlaneView<'_, f32>>) -> T,
     ) -> Result<T, ButteraugliError> {
         pulse.check().map_err(ButteraugliError::Cancelled)?;
         validate_linear_planes(planes, self.width, self.height)?;
         if want_diffmap {
             return self.compare_linear_planes_impl_with_pulse(
                 planes,
+                skip_scores,
                 pulse,
-                |score, p3, map| {
-                    if !score.is_finite() || !p3.is_finite() {
+                |scores, map| {
+                    if let Some((score, p3)) = scores
+                        && (!score.is_finite() || !p3.is_finite())
+                    {
                         return Err(ButteraugliError::NonFiniteResult);
                     }
                     pulse.check().map_err(ButteraugliError::Cancelled)?;
-                    Ok(consume(score, p3, Some(map)))
+                    Ok(consume(scores, Some(map)))
                 },
             )?;
         }
@@ -1925,14 +1942,18 @@ impl ButteraugliReference {
                 &self.params,
                 &self.pool,
                 false,
+                false,
                 pulse,
-                |score, pnorm_3, _| ButteraugliResult::score_only(score, pnorm_3),
+                |scores, _| {
+                    let (score, pnorm_3) = scores.expect("requested scores");
+                    ButteraugliResult::score_only(score, pnorm_3)
+                },
             )?;
             if !result.score.is_finite() || !result.pnorm_3.is_finite() {
                 return Err(ButteraugliError::NonFiniteResult);
             }
             pulse.check().map_err(ButteraugliError::Cancelled)?;
-            return Ok(consume(result.score, result.pnorm_3, None));
+            return Ok(consume(Some((result.score, result.pnorm_3)), None));
         }
 
         let intensity_target = self.params.intensity_target();
@@ -2053,7 +2074,7 @@ impl ButteraugliReference {
             return Err(ButteraugliError::NonFiniteResult);
         }
         pulse.check().map_err(ButteraugliError::Cancelled)?;
-        Ok(consume(score, pnorm_3, None))
+        Ok(consume(Some((score, pnorm_3)), None))
     }
 
     /// Internal comparison implementation for planar linear RGB input,
@@ -2103,16 +2124,21 @@ impl ButteraugliReference {
     ) -> Result<T, ButteraugliError> {
         self.compare_linear_planes_impl_with_pulse(
             planes,
+            false,
             &how_far::StopOnly::borrowed(stop),
-            consume,
+            |scores, map| {
+                let (s, p) = scores.expect("requested scores");
+                consume(s, p, map)
+            },
         )
     }
 
     fn compare_linear_planes_impl_with_pulse<T>(
         &self,
         planes: [PlaneView<'_, f32>; 3],
+        skip_scores: bool,
         pulse: &dyn how_far::Pulse,
-        consume: impl FnOnce(f64, f64, PlaneView<'_, f32>) -> T,
+        consume: impl FnOnce(Option<(f64, f64)>, PlaneView<'_, f32>) -> T,
     ) -> Result<T, ButteraugliError> {
         // Cooperative cancellation: outermost per-scale boundary — checked
         // before the scale dispatch below, never inside the kernels.
@@ -2127,8 +2153,9 @@ impl ButteraugliReference {
                 &self.params,
                 &self.pool,
                 true,
+                skip_scores,
                 pulse,
-                |s, p, m| consume(s, p, m.expect("requested map")),
+                |scores, m| consume(scores, m.expect("requested map")),
             );
         }
 
@@ -2218,11 +2245,15 @@ impl ButteraugliReference {
             sub.recycle(pool);
         }
 
-        let (score, pnorm_3) = compute_score_from_diffmap(&diffmap);
+        let scores = if skip_scores {
+            None
+        } else {
+            Some(compute_score_from_diffmap(&diffmap))
+        };
 
         let diffmap = crate::image::PooledImageF::wrap(diffmap, pool);
         let view = PlaneView::new_stride(diffmap.data(), width, height, diffmap.stride());
-        Ok(consume(score, pnorm_3, view))
+        Ok(consume(scores, view))
     }
 
     /// Internal comparison implementation for planar linear RGB input.
