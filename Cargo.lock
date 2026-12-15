@@ -253,7 +253,7 @@ dependencies = [
  "iai-callgrind",
  "image",
  "imgref",
- "linear-srgb 0.6.12",
+ "linear-srgb",
  "rayon",
  "rgb",
  "zenbench",
@@ -901,18 +901,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "linear-srgb"
-version = "0.6.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0e61c33d85bc56dcaf27cdf48ca32b8e34af7236584eb1d8a47316c49e0be1"
-dependencies = [
- "archmage",
- "bytemuck",
- "magetypes",
- "num-traits",
 ]
 
 [[package]]
@@ -2083,7 +2071,7 @@ dependencies = [
  "how-far",
  "lcms",
  "libm",
- "linear-srgb 0.7.1",
+ "linear-srgb",
  "magemath",
  "magetypes",
  "once_cell",

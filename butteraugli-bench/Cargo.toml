@@ -19,7 +19,7 @@ cc = "1.4.4"
 butteraugli = { workspace = true, features = ["__bench"] }
 butteraugli-published = { package = "butteraugli", version = "=0.9.3" }
 rayon = { workspace = true }
-linear-srgb = "0.6.12"
+linear-srgb = "0.7.1"
 image = { workspace = true }
 imgref = { workspace = true }
 rgb = { workspace = true }
