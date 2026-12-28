@@ -301,11 +301,17 @@ fn shared_metric_prepared_and_region_contracts() {
     for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
         let mut metric =
             ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        assert_eq!(
+            metric.preferred_input_format(),
+            InputFormatPreference::LinearRgbF32Planar
+        );
         let p = profile((32, 32));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_metric(&mut metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_max_threads_one(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_map_semantics(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared(&mut metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_regions(&metric, &p));
+        zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepare_region(&metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_resource_plan(&metric, &p));
         zenpsy_testkit::assert_conformance(zenpsy_testkit::check_prepared_resource_plan(
             &metric, &p,
@@ -1303,4 +1309,148 @@ fn wide_gamut_and_rgb16_parity_with_zenpixels_convert_and_rejections() {
             .with_color(color(Primaries::Bt2020, Transfer::Linear)),
     );
     assert_eq!(err_kind(&metric, &ov_planar), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn evaluate_shared_is_send_sync_and_bit_identical_across_threads() {
+    use core::num::NonZeroUsize;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<butteraugli::PreparedButteraugli>();
+    assert_send_sync::<butteraugli::ButteraugliRegion<'_>>();
+
+    let (w, h) = (64u32, 64u32);
+    let r = pixels(w as usize, h as usize, 0);
+    let c1 = pixels(w as usize, h as usize, 3);
+    let c2 = pixels(w as usize, h as usize, 7);
+    let (rf, c1f, c2f) = (frame(&r, w, h), frame(&c1, w, h), frame(&c2, w, h));
+
+    let tile = PixelRect::new(2, 4, 17, 19);
+    let rc1 = pixels(17, 19, 4);
+    let rc2 = pixels(17, 19, 9);
+    let (rc1f, rc2f) = (frame(&rc1, 17, 19), frame(&rc2, 17, 19));
+
+    for numerics in [Numerics::Fast, Numerics::LibjxlExact] {
+        let metric =
+            ButteraugliMetric::with_params(ButteraugliParams::default().with_numerics(numerics));
+        let mut prep = metric.warm_reference(&rf, EvalOpts::new()).unwrap();
+        let map_opts = EvalOpts::new().with_map(ButteraugliMetric::MAP_KEY);
+        let exp1 = prep.evaluate(&c1f, map_opts).unwrap();
+        let exp2 = prep.evaluate(&c2f, map_opts).unwrap();
+        // Release retained scratch first, then borrow region and evaluate concurrently via &self.
+        prep.release_scratch();
+        let mut reg = prep.warm_region(tile, EvalOpts::new()).unwrap();
+        let rexp1 = reg.evaluate(&rc1f, map_opts).unwrap();
+        let rexp2 = reg.evaluate(&rc2f, map_opts).unwrap();
+
+        let map_bits = |e: &helpers::Assessment| -> Vec<u32> {
+            let m = e.map(ButteraugliMetric::MAP_KEY).unwrap();
+            (0..m.values.height())
+                .flat_map(|y| m.values.row_as::<f32>(y).unwrap().iter().copied())
+                .map(f32::to_bits)
+                .collect()
+        };
+
+        reg.release_scratch();
+        std::thread::scope(|scope| {
+            let p_ref = &prep;
+            let r_ref = &reg;
+            let c1_ref = &c1f;
+            let c2_ref = &c2f;
+            let rc1_ref = &rc1f;
+            let rc2_ref = &rc2f;
+            let h1 = scope.spawn(move || {
+                let a = p_ref
+                    .evaluate_shared(c1_ref, map_opts.with_max_threads(NonZeroUsize::MIN))
+                    .unwrap();
+                let b = r_ref
+                    .evaluate_shared(rc1_ref, map_opts.with_max_threads(NonZeroUsize::MIN))
+                    .unwrap();
+                (a, b)
+            });
+            let h2 = scope.spawn(move || {
+                let a = p_ref.evaluate_shared(c2_ref, map_opts).unwrap();
+                let b = r_ref.evaluate_shared(rc2_ref, map_opts).unwrap();
+                (a, b)
+            });
+            let (g1, rg1) = h1.join().unwrap();
+            let (g2, rg2) = h2.join().unwrap();
+            assert_eq!(values(&g1), values(&exp1));
+            assert_eq!(map_bits(&g1), map_bits(&exp1));
+            assert_eq!(values(&g2), values(&exp2));
+            assert_eq!(map_bits(&g2), map_bits(&exp2));
+            assert_eq!(values(&rg1), values(&rexp1));
+            assert_eq!(map_bits(&rg1), map_bits(&rexp1));
+            assert_eq!(values(&rg2), values(&rexp2));
+            assert_eq!(map_bits(&rg2), map_bits(&rexp2));
+        });
+
+        // Resource plan reports zero context_init when max_threads forces serial.
+        let q1 = ResourceQuery::new(FrameSpec::from_frame(&rf)).with_max_threads(NonZeroUsize::MIN);
+        let p1 = metric.plan_resources(&q1).unwrap();
+        assert_eq!(p1.max_scaling_threads(), 1);
+        assert_eq!(p1.context_init(), MemoryFootprint::ZERO);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn max_threads_one_and_two_never_initialize_rayon_pool() {
+    use core::num::NonZeroUsize;
+    const CHILD_ENV: &str = "BUTTERAUGLI_MAX_THREADS_CHILD";
+    if let Ok(cap_str) = std::env::var(CHILD_ENV) {
+        let cap: usize = cap_str.parse().unwrap();
+        let read_threads = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let (w, h) = (128u32, 128u32);
+        let r = pixels(w as usize, h as usize, 0);
+        let c = pixels(w as usize, h as usize, 5);
+        let (rf, cf) = (frame(&r, w, h), frame(&c, w, h));
+        let before = read_threads();
+        let mut metric = ButteraugliMetric::new();
+        let opts = EvalOpts::new().with_max_threads(NonZeroUsize::new(cap).unwrap());
+        let out = metric.evaluate(&rf, &cf, opts).unwrap();
+        assert!(out.primary_score().unwrap().value.is_finite());
+        let after = read_threads();
+        let spawned = after.saturating_sub(before);
+        assert!(
+            spawned <= cap,
+            "ButteraugliMetric with max_threads({cap}) spawned {spawned} extra thread(s) (before={before}, after={after})"
+        );
+        let avail = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        if cap == 1 || avail > cap {
+            assert_eq!(
+                after, before,
+                "ButteraugliMetric with max_threads({cap}) initialized Rayon pool (before={before}, after={after}, avail={avail})"
+            );
+        }
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for cap in [1usize, 2] {
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "max_threads_one_and_two_never_initialize_rayon_pool",
+                "--test-threads=1",
+            ])
+            .env_remove("RAYON_NUM_THREADS")
+            .env(CHILD_ENV, cap.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child process (cap={cap}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

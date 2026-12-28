@@ -11,7 +11,7 @@
   </picture>
 </a>
 
-Butteraugli scores how different two images look to a human, as a pure-Rust, 100% safe port of [libjxl](https://github.com/libjxl/libjxl)'s metric (no C dependencies; AVX-512, AVX2, NEON and WASM SIMD chosen at runtime). `0.0` means identical, below `1.0` is good, and above `2.0` is a visible difference; scores match libjxl's `butteraugli_main` to within FMA rounding.
+Butteraugli scores how different two images look to a human, as a Pure safe-Rust (`#![forbid(unsafe_code)]`) port of [libjxl](https://github.com/libjxl/libjxl)'s metric (no C dependencies; AVX-512, AVX2, NEON and WASM SIMD chosen at runtime). `0.0` means identical, below `1.0` is good, and above `2.0` is a visible difference; scores match libjxl's `butteraugli_main` to within FMA rounding.
 
 ## Quick start
 
@@ -62,7 +62,7 @@ For the generic metric API (`prepare_reference`, `EvalOpts`, maps, cancellation,
 | Feature `avx512` | **on** | AVX-512 runtime dispatch when CPU supports it |
 | Feature `linear-planes` | off | Typed strided planar linear-light `f32` `Scorer` (no interleave step) |
 | Feature `jxl-xyb` | off | Fast analytic ISO/IEC 18181-1 XYB bridge (default opsin only, no CMS, within `2e-4` score) |
-| Feature `zenpsy` | off | `zenpsy-api` 0.1 / `zenpixels` 0.6 metric adapter (`ButteraugliMetric`; CMS via `zenpixels-convert`) |
+| Feature `zenpsy` | off | `zenpsy-api` 0.1.3 / `zenpixels` 0.6 metric adapter (`ButteraugliMetric`; CMS via `zenpixels-convert`) |
 | Feature `iir-blur` | off | O(N) recursive Gaussian (faster off AVX-512; **not** libjxl score-parity) |
 
 ## More documentation

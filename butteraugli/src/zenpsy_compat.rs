@@ -11,10 +11,10 @@ use zenpsy_api::zenpixels::{
 };
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
-    FrameView, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric,
-    MetricError, MetricId, MetricResult, OperationKind, PrepareReference, PrepareRegion,
-    ReferenceMemory, ResourcePlan, ResourceQuery, Score, ScoreScale, ScoreSpec, SpatialPooling,
-    WarmReference, helpers, whereat,
+    FrameView, InputFormatPreference, MapNormalization, MapRequest, MapView, MemoryAmount,
+    MemoryFootprint, Metric, MetricError, MetricId, MetricResult, OperationKind, PrepareReference,
+    PrepareRegion, ReferenceMemory, ResourcePlan, ResourceQuery, Score, ScoreScale, ScoreSpec,
+    SpatialPooling, WarmReference, helpers, whereat,
 };
 
 const MAX_SPEC: ScoreSpec = ScoreSpec::new("butteraugli_max", Direction::Lower)
@@ -677,8 +677,8 @@ fn check_dims(w: u32, h: u32, query: &ResourceQuery<'_>) -> MetricResult<u64> {
     Ok(px)
 }
 
-fn context_init_footprint() -> MemoryFootprint {
-    let (est, bnd, exact) = crate::plan::context_init_bytes();
+fn context_init_footprint(max_threads: Option<core::num::NonZeroUsize>) -> MemoryFootprint {
+    let (est, bnd, exact) = crate::plan::context_init_bytes(max_threads);
     let amt = if exact {
         MemoryAmount::exact(est)
     } else {
@@ -778,7 +778,7 @@ fn plan_closed_form(
             };
             let prep = add_unpack(pp_amt, r, None)?.max_envelope(MemoryAmount::exact(ret));
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(context_init_footprint())
+                .with_context_init(context_init_footprint(query.max_threads()))
                 .with_prepare_peak(MemoryFootprint::host_only(prep))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
                 .with_max_scaling_threads(bnd_t)
@@ -856,7 +856,7 @@ fn plan_closed_form(
             let out = crate::plan::owned_output_bytes(px, want_map, query.delivery())
                 .ok_or_else(|| error(ErrorKind::Resource))?;
             Ok(ResourcePlan::modeled(op)
-                .with_context_init(context_init_footprint())
+                .with_context_init(context_init_footprint(query.max_threads()))
                 .with_eval_scratch(MemoryFootprint::host_only(cold_s))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out)))
                 .with_concurrency(lanes)
@@ -896,6 +896,9 @@ impl Metric for ButteraugliMetric {
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
+    }
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::LinearRgbF32Planar
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_closed_form(OperationKind::Evaluate, query, &self.params, None, None)
@@ -959,40 +962,9 @@ impl PrepareReference for ButteraugliMetric {
         Ok(PreparedButteraugli { reference })
     }
 }
-impl WarmReference for PreparedButteraugli {
-    type Output = helpers::Assessment;
-    fn score_specs(&self) -> &[ScoreSpec] {
-        &SCORES
-    }
-    fn map_specs(&self) -> &[ScoreSpec] {
-        &MAPS
-    }
-    fn is_deterministic(&self) -> bool {
-        true
-    }
-    fn release_scratch(&mut self) {
-        self.reference.shrink_to_fit();
-    }
-    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        let (w, h) = (
-            self.reference.width() as u32,
-            self.reference.height() as u32,
-        );
-        plan_closed_form(
-            OperationKind::WarmEvaluate,
-            query,
-            self.reference.params(),
-            Some((w, h)),
-            None,
-        )
-    }
-    fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
-        own(o.skip_scores() && o.diagnostics(), |f| {
-            self.with_evaluation(c, o, f)
-        })
-    }
-    fn with_evaluation(
-        &mut self,
+impl PreparedButteraugli {
+    fn eval_with(
+        &self,
         c: &FrameView<'_>,
         o: EvalOpts<'_>,
         f: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
@@ -1022,6 +994,58 @@ impl WarmReference for PreparedButteraugli {
         .map_err(|e| native_error(e, o))?
     }
 }
+
+impl WarmReference for PreparedButteraugli {
+    type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORES
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAPS
+    }
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+    fn release_scratch(&mut self) {
+        self.reference.shrink_to_fit();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h) = (
+            self.reference.width() as u32,
+            self.reference.height() as u32,
+        );
+        plan_closed_form(
+            OperationKind::WarmEvaluate,
+            query,
+            self.reference.params(),
+            Some((w, h)),
+            None,
+        )
+    }
+    fn evaluate(&mut self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        own(o.skip_scores() && o.diagnostics(), |f| {
+            self.eval_with(c, o, f)
+        })
+    }
+    fn evaluate_shared(&self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        own(o.skip_scores() && o.diagnostics(), |f| {
+            self.eval_with(c, o, f)
+        })
+    }
+    fn with_evaluation(
+        &mut self,
+        c: &FrameView<'_>,
+        o: EvalOpts<'_>,
+        f: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        self.eval_with(c, o, f)
+    }
+}
+// Note: `PrepareRegion::region_alignment_pixels()` stays `None` because
+// `ButteraugliReference::validate_region` aligns only the region origin `(x, y)`
+// to 2 pixels when a half-scale cache is present while permitting odd interior
+// region dimensions (e.g. `17×19`); `zenpsy-api`'s checked alignment gate would
+// also require aligned `(x + width, y + height)` endpoints.
 impl PrepareRegion for PreparedButteraugli {
     type Region<'a> = ButteraugliRegion<'a>;
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
@@ -1080,6 +1104,35 @@ impl PrepareRegion for PreparedButteraugli {
         })
     }
 }
+fn eval_region_with(
+    parent: &ButteraugliReference,
+    rect: (usize, usize, usize, usize),
+    scratch: &mut ButteraugliScratch,
+    c: &FrameView<'_>,
+    o: EvalOpts<'_>,
+    f: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+) -> MetricResult<()> {
+    controls(o)?;
+    if c.size() != (rect.2 as u32, rect.3 as u32) {
+        return Err(error(ErrorKind::DimensionMismatch));
+    }
+    let input = input(c, o, parent.params())?;
+    let want_map = o.map_request().wants_key(ButteraugliMetric::MAP_KEY);
+    let skip_scores = o.skip_scores() && want_map;
+    bounded(o, || {
+        parent.compare_region_with_mode(
+            rect,
+            input.planes(),
+            scratch,
+            want_map,
+            skip_scores,
+            o.pulse(),
+            |scores, m| lend(scores, m, f),
+        )
+    })
+    .map_err(|e| native_error(e, o))?
+}
+
 impl WarmReference for ButteraugliRegion<'_> {
     type Output = helpers::Assessment;
     fn score_specs(&self) -> &[ScoreSpec] {
@@ -1115,32 +1168,19 @@ impl WarmReference for ButteraugliRegion<'_> {
             self.with_evaluation(c, o, f)
         })
     }
+    fn evaluate_shared(&self, c: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        let mut scratch = ButteraugliScratch::default();
+        own(o.skip_scores() && o.diagnostics(), |f| {
+            eval_region_with(self.parent, self.rect, &mut scratch, c, o, f)
+        })
+    }
     fn with_evaluation(
         &mut self,
         c: &FrameView<'_>,
         o: EvalOpts<'_>,
         f: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        controls(o)?;
-        if c.size() != (self.rect.2 as u32, self.rect.3 as u32) {
-            return Err(error(ErrorKind::DimensionMismatch));
-        }
-        let input = input(c, o, self.parent.params())?;
-        let (parent, rect, scratch) = (self.parent, self.rect, &mut self.scratch);
-        let want_map = o.map_request().wants_key(ButteraugliMetric::MAP_KEY);
-        let skip_scores = o.skip_scores() && want_map;
-        bounded(o, || {
-            parent.compare_region_with_mode(
-                rect,
-                input.planes(),
-                scratch,
-                want_map,
-                skip_scores,
-                o.pulse(),
-                |scores, m| lend(scores, m, f),
-            )
-        })
-        .map_err(|e| native_error(e, o))?
+        eval_region_with(self.parent, self.rect, &mut self.scratch, c, o, f)
     }
 }
 

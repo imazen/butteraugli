@@ -93,17 +93,25 @@ pub(crate) fn uses_transposed_blur() -> bool {
 }
 
 /// Default rayon thread pool size without initializing the global pool.
-#[cfg(feature = "zenpsy")]
+#[cfg(any(feature = "zenpsy", feature = "rayon"))]
+#[cfg_attr(not(feature = "zenpsy"), allow(dead_code))]
 pub(crate) fn default_pool_threads() -> usize {
     #[cfg(feature = "rayon")]
     {
-        if let Ok(val) = std::env::var("RAYON_NUM_THREADS")
-            && let Ok(n) = val.parse::<usize>()
-            && n > 0
-        {
-            return n;
-        }
-        std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+        let configured = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|val| val.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_RS_NUM_CPUS")
+                    .ok()
+                    .and_then(|val| val.parse::<usize>().ok())
+            });
+        configured
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+            })
+            .min(rayon::max_num_threads())
     }
     #[cfg(not(feature = "rayon"))]
     {
@@ -148,19 +156,25 @@ pub(crate) fn resolve_threads(max_threads: Option<core::num::NonZeroUsize>) -> (
 /// One-time process-global heap initialization (`context_init`).
 ///
 /// Butteraugli's own sRGB lookup tables live in `.bss` (`LazyLock<[f32; 256]>`),
-/// using 0 heap bytes. When `rayon` is enabled, the first call lazily creates
-/// rayon's global thread pool registry (`~5 KiB + 7.15 KiB * pool_threads`).
+/// using 0 heap bytes. When `rayon` is enabled and `max_threads` does not force
+/// serial execution before pool creation, the first call lazily creates rayon's
+/// global thread pool registry (`~5 KiB + 7.15 KiB * pool_threads`).
 #[cfg(feature = "zenpsy")]
-pub(crate) fn context_init_bytes() -> (u64, u64, bool) {
+pub(crate) fn context_init_bytes(max_threads: Option<core::num::NonZeroUsize>) -> (u64, u64, bool) {
     #[cfg(feature = "rayon")]
     {
-        let threads = default_pool_threads() as u64;
+        let threads = default_pool_threads();
+        if max_threads.is_some_and(|n| n.get() == 1 || n.get() < threads) {
+            return (0, 0, true);
+        }
+        let threads = threads as u64;
         let est = 5_000u64.saturating_add(7_150u64.saturating_mul(threads));
         let bnd = 8_192u64.saturating_add(8_192u64.saturating_mul(threads));
         (est, bnd, false)
     }
     #[cfg(not(feature = "rayon"))]
     {
+        let _ = max_threads;
         (0, 0, true)
     }
 }

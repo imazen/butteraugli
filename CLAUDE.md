@@ -33,16 +33,21 @@ it, including when the caller reuses scratch across parents or unwinds.
 the `zenpsy` adapter's `reference_memory` also estimates shared backing metadata,
 pool descriptors and wrapper storage, with candidate scratch reported unknown.
 
-`zenpsy` targets crates.io `zenpsy-api` 0.1.0 (zenpixels 0.6) `FrameView` ingress and
+`zenpsy` targets crates.io `zenpsy-api` 0.1.3 (zenpixels 0.6) `FrameView` ingress and
 implementer helpers; zensim's `src/zenpsy.rs` is the sibling reference adapter.
 Map key `butteraugli.diffmap` follows zensim's `<family>.diffmap`. `max_threads`
 goes through `diff::with_thread_ceiling`: a thread-local flag makes `maybe_join`
-run inline when the current rayon pool exceeds the ceiling (no pool is built).
+run inline when `n == 1`, when outside a Rayon pool whose default size exceeds `n`,
+or when the current Rayon pool exceeds the ceiling (avoiding global pool creation
+when serial fallback applies).
 Linear planar input is borrowed only when each plane is one f32-aligned slab
 (`as_strided_samples`); banded planes take the packing path, bit-identical. It
-accepts RGB8 sRGB and packed/planar linear RGBF32; rejects pending orientation,
-HDR metadata, unsupported interpretations and sub-8px geometry. Diagnostics are
-opt-in; both numerics lend the native pooled map, including on consumer errors.
+accepts BT.709, Display P3, and BT.2020 sRGB (`RGB8`, `RGB16`, `RGBF32`) and
+packed/planar linear `RGBF32`; rejects pending orientation, ICC, alpha, narrow
+range, HDR metadata, unsupported interpretations, and sub-8px geometry.
+Diagnostics are opt-in (including `MapRequest::NamedSet` and `skip_scores`);
+both numerics lend the native pooled map, including on consumer errors, and both
+`PreparedButteraugli` and `ButteraugliRegion` implement `evaluate_shared(&self)`.
 `jxl-xyb` supports default standardized JXL opsin and Fast numerics, with raw
 absorbance blur/downsampling. Algebraically commuting the transform and blur
 introduces rounding differences; SDR/HDR tests bound scores and every map cell.
@@ -116,10 +121,11 @@ it is an image-buffer admission estimate, not a hard RSS ceiling.
 `planar_memory_estimate` tests resolution boundaries, overflow and repeated
 strided comparisons; these retained-storage tests do not measure transient RSS.
 
-## Release state (2026-12-12)
+## Release state (2026-12-28)
 
-- **Latest published = 0.9.3.** The unpublished 0.9.4 changes ship in 0.10.0.
-  See `CHANGELOG.md`, `docs/MIGRATION_0.10.md` and `docs/RELEASE_0.10.md`.
+- **Latest published = 0.10.0** (published 2026-12-14). `0.10.1` is prepared on `main`
+  (upgrading `zenpsy-api` to `0.1.3` with `preferred_input_format`, `evaluate_shared`,
+  and serial thread-cap pool avoidance); see `CHANGELOG.md`.
 - Run semver-checks with default features and with explicit features. The
   removal of `internals` affects the explicit-feature result. The default
   methods' diffmap behavior change requires API tests because their Rust
