@@ -2051,7 +2051,8 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.6.0"
-source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f655a3e7017a7ea205a3cf821c94273d81b5297b41c7ebfb7541e29aa800f6e"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -2081,19 +2082,24 @@ dependencies = [
 
 [[package]]
 name = "zenpsy-api"
-version = "0.1.1"
-source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daa785df9bd403ca91cb35d4eaf7ad1a9d8c07cf57f3760b6f922f6cedf6a3f1"
 dependencies = [
+ "archmage",
  "enough",
  "how-far",
+ "magetypes",
  "whereat",
  "zenpixels",
+ "zenpixels-convert",
 ]
 
 [[package]]
 name = "zenpsy-testkit"
 version = "0.1.1"
-source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8051e89188e7a360591f1620c22d41afd1ea051333bb704d90bbcda088cdb4f"
 dependencies = [
  "bytemuck",
  "how-far",

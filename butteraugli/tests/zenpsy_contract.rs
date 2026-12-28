@@ -942,3 +942,327 @@ fn named_set_and_skip_scores_preserve_bit_exact_diffmap() {
         );
     }
 }
+
+#[test]
+fn wide_gamut_and_rgb16_parity_with_zenpixels_convert_and_rejections() {
+    use std::sync::Arc;
+    use zenpixels_convert::{ConvertExt, ConvertPolicy, formats as cf, icc_profiles};
+    use zenpsy_api::zenpixels::{
+        AlphaMode, ColorSpace, HlgMode, Orientation, PixelBuf, PixelFormat, PixelView, PlanarView,
+        PlaneFormat, PlaneRole, PlaneView, Primaries, RenderingIntent, SampleLayout, SampleStride,
+        SampleType, SignalRange, Transfer,
+    };
+
+    let (w, h) = (32u32, 24u32);
+    let n = (w * h) as usize;
+    let u8_r: Vec<[u8; 3]> = (0..n)
+        .map(|i| {
+            [
+                ((i * 19 + 7) % 256) as u8,
+                ((i * 37 + 13) % 256) as u8,
+                ((i * 53 + 29) % 256) as u8,
+            ]
+        })
+        .collect();
+    let u8_c: Vec<[u8; 3]> = u8_r
+        .iter()
+        .map(|p| [p[0].saturating_add(7), p[1].saturating_sub(5), p[2]])
+        .collect();
+    let u16_r: Vec<[u16; 3]> = u8_r.iter().map(|p| p.map(|v| u16::from(v) * 257)).collect();
+    let u16_c: Vec<[u16; 3]> = u8_c.iter().map(|p| p.map(|v| u16::from(v) * 257)).collect();
+    let sf32_r: Vec<[f32; 3]> = u16_r
+        .iter()
+        .map(|p| p.map(|v| f32::from(v) / 65535.0))
+        .collect();
+    let sf32_c: Vec<[f32; 3]> = u16_c
+        .iter()
+        .map(|p| p.map(|v| f32::from(v) / 65535.0))
+        .collect();
+    let lin_r: Vec<[f32; 3]> = sf32_r
+        .iter()
+        .map(|p| {
+            p.map(|v| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            })
+        })
+        .collect();
+    let lin_c: Vec<[f32; 3]> = sf32_c
+        .iter()
+        .map(|p| {
+            p.map(|v| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            })
+        })
+        .collect();
+
+    let color = |prim, tf| ColorSpace::rgb(prim, tf, SignalRange::Full, AlphaMode::None, None);
+    fn pv_with<'a>(
+        w: u32,
+        h: u32,
+        bytes: &'a [u8],
+        bpp: usize,
+        fmt: &'a PixelFormat,
+    ) -> FrameView<'a> {
+        FrameView::Packed(PixelView::new(bytes, w, h, w as usize * bpp, fmt).unwrap())
+    }
+    let policy = ConvertPolicy::working_linear();
+    let mut metric = ButteraugliMetric::new();
+    let score_pair = |m: &mut ButteraugliMetric, r: &FrameView<'_>, c: &FrameView<'_>| {
+        m.evaluate(r, c, EvalOpts::new())
+            .unwrap()
+            .scores()
+            .next()
+            .unwrap()
+            .value
+    };
+
+    fn u8_bytes(v: &[[u8; 3]]) -> Vec<u8> {
+        v.as_flattened().to_vec()
+    }
+    fn u16_bytes(v: &[[u16; 3]]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|px| px.iter().flat_map(|x| x.to_ne_bytes()))
+            .collect()
+    }
+    fn f32_bytes(v: &[[f32; 3]]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|px| px.iter().flat_map(|x| x.to_ne_bytes()))
+            .collect()
+    }
+    let u8_r_b = u8_bytes(&u8_r);
+    let u8_c_b = u8_bytes(&u8_c);
+    let u16_r_b = u16_bytes(&u16_r);
+    let u16_c_b = u16_bytes(&u16_c);
+    let sf32_r_b = f32_bytes(&sf32_r);
+    let sf32_c_b = f32_bytes(&sf32_c);
+
+    for prim in [Primaries::Bt709, Primaries::DisplayP3, Primaries::Bt2020] {
+        let lin_fmt =
+            PixelFormat::new(SampleLayout::RGBF32, color(prim, Transfer::Linear)).unwrap();
+        let lin_r_buf =
+            PixelBuf::from_typed(lin_r.as_flattened().to_vec(), w, h, lin_fmt.clone()).unwrap();
+        let lin_c_buf =
+            PixelBuf::from_typed(lin_c.as_flattened().to_vec(), w, h, lin_fmt.clone()).unwrap();
+        let conv_r = lin_r_buf
+            .as_view()
+            .convert_to(&cf::RGBF32_LINEAR, &policy)
+            .unwrap();
+        let conv_c = lin_c_buf
+            .as_view()
+            .convert_to(&cf::RGBF32_LINEAR, &policy)
+            .unwrap();
+        let oracle = score_pair(
+            &mut metric,
+            &FrameView::Packed(conv_r.as_view()),
+            &FrameView::Packed(conv_c.as_view()),
+        );
+
+        // Native linear packed.
+        let got_lin = score_pair(
+            &mut metric,
+            &FrameView::Packed(lin_r_buf.as_view()),
+            &FrameView::Packed(lin_c_buf.as_view()),
+        );
+        assert!(
+            (got_lin - oracle).abs() < 1e-4,
+            "{prim:?} lin packed: {got_lin} != {oracle}"
+        );
+
+        // Native linear planar (strided).
+        let stride = w as usize + 3;
+        let make_planes = |src: &[[f32; 3]]| -> [Vec<f32>; 3] {
+            core::array::from_fn(|c| {
+                let mut out = vec![f32::NAN; (h as usize - 1) * stride + w as usize];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        out[y * stride + x] = src[y * w as usize + x][c];
+                    }
+                }
+                out
+            })
+        };
+        let pr = make_planes(&lin_r);
+        let pc = make_planes(&lin_c);
+        fn make_planar<'a>(
+            planes: &'a [Vec<f32>; 3],
+            w: u32,
+            h: u32,
+            stride: usize,
+            cs: ColorSpace,
+        ) -> FrameView<'a> {
+            let views = core::array::from_fn::<_, 3, _>(|c| {
+                PlaneView::from_samples_strided(
+                    &planes[c],
+                    w,
+                    h,
+                    SampleStride(stride),
+                    PlaneFormat::new(
+                        [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                        SampleType::F32,
+                    ),
+                )
+                .unwrap()
+            });
+            FrameView::Planar(PlanarView::new(w, h, &views).unwrap().with_color(cs))
+        }
+        let got_planar = score_pair(
+            &mut metric,
+            &make_planar(&pr, w, h, stride, color(prim, Transfer::Linear)),
+            &make_planar(&pc, w, h, stride, color(prim, Transfer::Linear)),
+        );
+        assert!(
+            (got_planar - oracle).abs() < 1e-4,
+            "{prim:?} lin planar: {got_planar} != {oracle}"
+        );
+
+        // RGB8, RGB16, RGBF32 sRGB.
+        for (name, r_bytes, c_bytes, bpp, layout) in [
+            (
+                "RGB8",
+                u8_r_b.as_slice(),
+                u8_c_b.as_slice(),
+                3,
+                SampleLayout::RGB8,
+            ),
+            (
+                "RGB16",
+                u16_r_b.as_slice(),
+                u16_c_b.as_slice(),
+                6,
+                SampleLayout::RGB16,
+            ),
+            (
+                "RGBF32",
+                sf32_r_b.as_slice(),
+                sf32_c_b.as_slice(),
+                12,
+                SampleLayout::RGBF32,
+            ),
+        ] {
+            let fmt = PixelFormat::new(layout, color(prim, Transfer::Srgb)).unwrap();
+            let got = score_pair(
+                &mut metric,
+                &pv_with(w, h, r_bytes, bpp, &fmt),
+                &pv_with(w, h, c_bytes, bpp, &fmt),
+            );
+            assert!(
+                (got - oracle).abs() < 1e-4,
+                "{prim:?} {name} sRGB: {got} != {oracle}"
+            );
+            let spec = FrameSpec::packed(w, h, fmt);
+            assert!(plan_score(&metric, &ResourceQuery::new(spec)).is_ok());
+        }
+    }
+
+    // Fail-closed rejections: ICC, Unknown, alpha, PQ/HLG, narrow, rotated, non-finite f32.
+    let err_kind = |m: &ButteraugliMetric, f: &FrameView<'_>| {
+        m.warm_reference(f, EvalOpts::new())
+            .err()
+            .expect("expected refusal")
+            .error()
+            .kind()
+    };
+    let icc_fmt = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::from_icc(
+            Arc::from(icc_profiles::DISPLAY_P3_V4),
+            AlphaMode::None,
+            RenderingIntent::RelativeColorimetric,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&metric, &pv_with(w, h, &u8_r_b, 3, &icc_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    for (layout, bytes, bpp, cs) in [
+        (
+            SampleLayout::RGB16,
+            u16_r_b.as_slice(),
+            6,
+            color(Primaries::Unknown, Transfer::Srgb),
+        ),
+        (
+            SampleLayout::RGB16,
+            u16_r_b.as_slice(),
+            6,
+            color(Primaries::Bt2020, Transfer::Pq),
+        ),
+        (
+            SampleLayout::RGB16,
+            u16_r_b.as_slice(),
+            6,
+            color(Primaries::Bt2020, Transfer::Hlg(HlgMode::Scene)),
+        ),
+        (
+            SampleLayout::RGB16,
+            u16_r_b.as_slice(),
+            6,
+            ColorSpace::rgb(
+                Primaries::DisplayP3,
+                Transfer::Srgb,
+                SignalRange::Narrow,
+                AlphaMode::None,
+                None,
+            ),
+        ),
+    ] {
+        let fmt = PixelFormat::new(layout, cs).unwrap();
+        assert_eq!(
+            err_kind(&metric, &pv_with(w, h, bytes, bpp, &fmt)),
+            ErrorKind::UnsupportedInput
+        );
+    }
+    let rgba8_fmt = PixelFormat::new(
+        SampleLayout::RGBA8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::Opaque,
+            None,
+        ),
+    )
+    .unwrap();
+    let rgba8_buf = vec![128u8; n * 4];
+    assert_eq!(
+        err_kind(&metric, &pv_with(w, h, &rgba8_buf, 4, &rgba8_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let p3_16_fmt = PixelFormat::new(
+        SampleLayout::RGB16,
+        color(Primaries::DisplayP3, Transfer::Srgb),
+    )
+    .unwrap();
+    let FrameView::Packed(p3_pv) = pv_with(w, h, &u16_r_b, 6, &p3_16_fmt) else {
+        unreachable!()
+    };
+    assert_eq!(
+        err_kind(
+            &metric,
+            &FrameView::Packed(p3_pv.with_orientation(Orientation::Rotate90))
+        ),
+        ErrorKind::UnsupportedInput
+    );
+    let mut bad_f32 = sf32_r.clone();
+    bad_f32[3][2] = f32::NAN;
+    let bad_f32_b = f32_bytes(&bad_f32);
+    let p3_sf32_fmt = PixelFormat::new(
+        SampleLayout::RGBF32,
+        color(Primaries::DisplayP3, Transfer::Srgb),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&metric, &pv_with(w, h, &bad_f32_b, 12, &p3_sf32_fmt)),
+        ErrorKind::InvalidInput
+    );
+}
