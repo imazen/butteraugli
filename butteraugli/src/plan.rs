@@ -857,7 +857,10 @@ pub(crate) fn estimated_planar_peak_bytes(
 /// Input unpack cost for `zenpsy_compat::input()`.
 #[cfg(feature = "zenpsy")]
 pub(crate) fn unpack_bytes(spec: &zenpsy_api::FrameSpec) -> Option<(u64, u64)> {
-    use zenpsy_api::{FrameLayoutSpec, StorageKind, zenpixels::SampleLayout};
+    use zenpsy_api::{
+        FrameLayoutSpec, StorageKind,
+        zenpixels::{ColorSpace, Primaries, SampleLayout, Transfer},
+    };
     if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
         return Some((0, 0));
     }
@@ -865,11 +868,31 @@ pub(crate) fn unpack_bytes(spec: &zenpsy_api::FrameSpec) -> Option<(u64, u64)> {
     // `Input::Owned([Vec<f32>; 3])`: 3 planes × w × h × 4 bytes live through
     // the entire pipeline call.
     let owned_planes = px.checked_mul(12)?;
-    // Temporary buffer inside `helpers::extract_rgb`, dropped before the
-    // pipeline starts (`3 * px` for RGB8, `12 * px` for F32/banded).
+    // Only BT.709 RGB8 sRGB, BT.709 RGBF32 linear, and banded BT.709 planar
+    // allocate a temporary buffer inside `helpers::extract_rgb`; RGB16,
+    // RGBF32 sRGB, and Display P3/BT.2020 convert row-by-row directly into
+    // `owned_planes` with zero temporary buffer.
     let extract_tmp = match spec.layout() {
-        FrameLayoutSpec::Packed(f) if f.layout() == SampleLayout::RGB8 => px.checked_mul(3)?,
-        _ => px.checked_mul(12)?,
+        FrameLayoutSpec::Packed(f)
+            if f.layout() == SampleLayout::RGB8
+                && f.color().primaries() == Some(Primaries::Bt709)
+                && f.color().transfer() == Some(Transfer::Srgb) =>
+        {
+            px.checked_mul(3)?
+        }
+        FrameLayoutSpec::Packed(f)
+            if f.layout() == SampleLayout::RGBF32
+                && f.color().primaries() == Some(Primaries::Bt709)
+                && f.color().transfer() == Some(Transfer::Linear) =>
+        {
+            px.checked_mul(12)?
+        }
+        FrameLayoutSpec::Planar(p)
+            if p.color().and_then(ColorSpace::primaries) == Some(Primaries::Bt709) =>
+        {
+            px.checked_mul(12)?
+        }
+        _ => 0,
     };
     let extract_peak = owned_planes.checked_add(extract_tmp)?;
     Some((owned_planes, extract_peak))
