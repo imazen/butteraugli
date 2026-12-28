@@ -13,6 +13,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 None.
 
+## [0.10.1] - Unreleased
+
+### Added
+- Upgrade optional `zenpsy-api` dependency and `zenpsy-testkit` dev-dependency to `0.1.3`.
+- Implement `Metric::preferred_input_format() -> InputFormatPreference::LinearRgbF32Planar` on `ButteraugliMetric`.
+- Implement `WarmReference::evaluate_shared(&self)` on `PreparedButteraugli` and `ButteraugliRegion` for concurrent read-only evaluation against a shared prepared reference.
+- Support native Display P3 and BT.2020 SDR inputs (`RGB8`, `RGB16`, `RGBF32` sRGB and linear) in the `zenpsy` adapter (`#41`).
+- Support `MapRequest::NamedSet` and `skip_scores` map-only evaluation in the `zenpsy` adapter (`#39`).
+
+### Changed
+- Avoid initializing Rayon's global thread pool when `EvalOpts::with_max_threads(Some(n))` runs serially (`n == 1`, or outside a Rayon pool whose default size exceeds `n`), and report zero `context_init` bytes for serial thread caps. Apps that configure a smaller global Rayon pool via `build_global()` without setting `RAYON_NUM_THREADS` can retain parallelism under `max_threads` by calling inside `pool.install(..)` or setting `RAYON_NUM_THREADS`.
+- Tighten `unpack_bytes` resource planning for non-BT.709 and RGB16/sRGB inputs (`#42`) and update `butteraugli-bench` to `linear-srgb 0.7.1` (`#40`).
+
+### Fixed
+- Reject finite wide-gamut linear samples that overflow `f32` during primaries conversion to BT.709 as `ErrorKind::InvalidInput` (`#42`).
+
 ## [0.10.0] - 2026-12-14
 
 ### Breaking changes

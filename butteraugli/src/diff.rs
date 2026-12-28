@@ -41,17 +41,24 @@ pub(crate) fn with_thread_ceiling<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     #[cfg(feature = "rayon")]
-    if let Some(n) = max_threads
-        && rayon::current_num_threads() > n.get()
-    {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                SERIAL.with(|s| s.set(self.0));
+    if let Some(n) = max_threads {
+        // Avoid calling `rayon::current_num_threads()` when `n == 1` or when
+        // outside a Rayon pool whose default size exceeds `n`: querying the
+        // global pool lazily spawns all worker threads.
+        let force_serial = n.get() == 1
+            || (rayon::current_thread_index().is_none()
+                && crate::plan::default_pool_threads() > n.get())
+            || rayon::current_num_threads() > n.get();
+        if force_serial {
+            struct Restore(bool);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    SERIAL.with(|s| s.set(self.0));
+                }
             }
+            let _restore = Restore(SERIAL.with(|s| s.replace(true)));
+            return f();
         }
-        let _restore = Restore(SERIAL.with(|s| s.replace(true)));
-        return f();
     }
     f()
 }
