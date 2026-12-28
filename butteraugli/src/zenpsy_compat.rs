@@ -515,6 +515,9 @@ fn input<'a>(
                         return Err(error(ErrorKind::InvalidInput));
                     }
                     let out = gamut_to_bt709([red, grn, blu], prim);
+                    if !(out[0].is_finite() && out[1].is_finite() && out[2].is_finite()) {
+                        return Err(error(ErrorKind::InvalidInput));
+                    }
                     for c in 0..3 {
                         planes[c].push(out[c]);
                     }
@@ -539,6 +542,9 @@ fn input<'a>(
                         return Err(error(ErrorKind::InvalidInput));
                     }
                     let out = gamut_to_bt709([red, grn, blu], prim);
+                    if !(out[0].is_finite() && out[1].is_finite() && out[2].is_finite()) {
+                        return Err(error(ErrorKind::InvalidInput));
+                    }
                     for c in 0..3 {
                         planes[c].push(out[c]);
                     }

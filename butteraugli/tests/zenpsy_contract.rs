@@ -1265,4 +1265,42 @@ fn wide_gamut_and_rgb16_parity_with_zenpixels_convert_and_rejections() {
         err_kind(&metric, &pv_with(w, h, &bad_f32_b, 12, &p3_sf32_fmt)),
         ErrorKind::InvalidInput
     );
+
+    // Finite samples that overflow f32 during wide-gamut -> BT.709 matrix
+    // multiplication must fail closed as InvalidInput (both packed and planar).
+    let mut overflow_lin = lin_r.clone();
+    overflow_lin[2] = [3.0e38, 0.0, 0.0];
+    let overflow_lin_b = f32_bytes(&overflow_lin);
+    let bt2020_lin_fmt = PixelFormat::new(
+        SampleLayout::RGBF32,
+        color(Primaries::Bt2020, Transfer::Linear),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(
+            &metric,
+            &pv_with(w, h, &overflow_lin_b, 12, &bt2020_lin_fmt)
+        ),
+        ErrorKind::InvalidInput
+    );
+    let ov_planes: [Vec<f32>; 3] =
+        core::array::from_fn(|c| overflow_lin.iter().map(|px| px[c]).collect());
+    let ov_views = core::array::from_fn::<_, 3, _>(|c| {
+        PlaneView::from_samples(
+            &ov_planes[c],
+            w,
+            h,
+            PlaneFormat::new(
+                [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                SampleType::F32,
+            ),
+        )
+        .unwrap()
+    });
+    let ov_planar = FrameView::Planar(
+        PlanarView::new(w, h, &ov_views)
+            .unwrap()
+            .with_color(color(Primaries::Bt2020, Transfer::Linear)),
+    );
+    assert_eq!(err_kind(&metric, &ov_planar), ErrorKind::InvalidInput);
 }
