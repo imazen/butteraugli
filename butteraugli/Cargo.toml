@@ -119,7 +119,7 @@ archmage = { workspace = true, features = ["testable_dispatch"] }
 png = "0.18.1"
 
 # Testing utilities
-approx = "0.5.1"
+approx = "0.7.2"
 
 # Ergonomic cancellation tokens (`Stopper::cancelled()`) for cancellation tests
 almost-enough = "0.4.5"
